@@ -32,20 +32,22 @@ use url::Url;
 const DISK_CACHE_MAGIC: &[u8; 8] = b"MPMC01\0\0";
 const CACHE_SHARDS: usize = 16;
 const MAX_VERIFIED_TOKENS_PER_SHARD: usize = 256; // 4096 total across 16 shards
-const NEGATIVE_404_TTL: Duration = Duration::from_secs(300);
+const NEGATIVE_404_TTL: Duration = Duration::from_secs(30);
 const MAX_NEGATIVE_404_PER_SHARD: usize = 256; // 4096 total across 16 shards (~180 KiB max)
+pub const MAX_THUMBNAIL_FALLBACK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OBSERVED_AVATAR_SIZES: usize = 2;
 const MAX_EFFECTIVE_AVATAR_SIZES: usize = 2;
 const MAX_DECOMPRESSED_SCAN_BYTES: usize = 8 * 1024 * 1024;
 const STREAM_SCAN_CHUNK_BYTES: usize = 32 * 1024;
 const STREAM_SCAN_OVERLAP_BYTES: usize = 1024;
-pub const MAX_PRELOAD_SCAN_RAW_BYTES: usize = 2 * 1024 * 1024;
-const PRELOAD_QUEUE_CAPACITY: usize = 128;
+pub const MAX_PRELOAD_SCAN_RAW_BYTES: usize = 512 * 1024;
+const PRELOAD_QUEUE_CAPACITY: usize = 64;
 const PRELOAD_RECENT_TTL: Duration = Duration::from_secs(600);
 const PRELOAD_RECENT_MAX_ENTRIES: usize = 4096;
 const MAX_HINTS_PER_PAYLOAD: usize = 24;
 const DISK_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub const IMMUTABLE_MEDIA_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+pub const NO_STORE_CACHE_CONTROL: &str = "no-store";
 
 /// Fixed-size binary SHA-256 cache key (32 bytes inline, zero heap allocations).
 pub type CacheKey = [u8; 32];
@@ -466,6 +468,19 @@ impl CompactMime {
             Self::Other(s) => s,
         }
     }
+
+    pub fn is_image(&self) -> bool {
+        match self {
+            Self::ImagePng
+            | Self::ImageJpeg
+            | Self::ImageWebp
+            | Self::ImageGif
+            | Self::ImageAvif
+            | Self::ImageSvg => true,
+            Self::Other(s) => s.len() >= 6 && s[..6].eq_ignore_ascii_case("image/"),
+            _ => false,
+        }
+    }
 }
 
 /// Compact in-memory metadata (~56 bytes inline, 0 heap allocs for standard thumbnails/avatars).
@@ -503,6 +518,10 @@ impl CompactMeta {
 
     pub fn content_type(&self) -> &str {
         self.mime.as_str()
+    }
+
+    pub fn is_fallback_image(&self) -> bool {
+        self.mime.is_image() && self.body_len <= MAX_THUMBNAIL_FALLBACK_BYTES as u64
     }
 
     pub fn etag(&self, key: &CacheKey) -> String {
@@ -911,8 +930,9 @@ impl MediaCache {
         }
     }
 
-    /// Records a bounded short-TTL (5m) negative cache entry for upstream `404 Not Found` media
-    /// responses so client retry loops for missing/deleted avatars never hammer upstream homeservers.
+    /// Records a bounded short-TTL (30s) negative cache entry for upstream `404 Not Found` media
+    /// responses so client retry loops for missing/deleted avatars never hammer upstream homeservers
+    /// while recovering quickly if transient errors resolve or missing avatars are restored.
     pub fn record_negative_404(&self, key: &CacheKey, requires_auth: bool) {
         let now = Instant::now();
         let mut map = self.negative_404[shard_of(key)].lock();
@@ -979,7 +999,7 @@ impl MediaCache {
             .status(StatusCode::NOT_FOUND)
             .header(http::header::CONTENT_TYPE, "application/json")
             .header(http::header::CONTENT_LENGTH, BODY_BYTES.len().to_string())
-            .header(http::header::CACHE_CONTROL, "public, max-age=300")
+            .header(http::header::CACHE_CONTROL, NO_STORE_CACHE_CONTROL)
             .header("x-matrix-proxy-cache", "NEG-404")
             .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(
@@ -1216,9 +1236,21 @@ impl MediaCache {
         method: &Method,
         req_headers: &HeaderMap,
     ) -> Result<Response<Body>> {
+        let cache_tag = if hit.is_ram() { "HIT-RAM" } else { "HIT-DISK" };
+        self.build_hit_response_with_tag(key, hit, method, req_headers, cache_tag)
+            .await
+    }
+
+    pub async fn build_hit_response_with_tag(
+        self: &Arc<Self>,
+        key: &CacheKey,
+        hit: CacheHit,
+        method: &Method,
+        req_headers: &HeaderMap,
+        cache_tag: &'static str,
+    ) -> Result<Response<Body>> {
         let meta = hit.meta().clone();
         let etag = meta.etag(key);
-        let cache_tag = if hit.is_ram() { "HIT-RAM" } else { "HIT-DISK" };
 
         if let Some(inm) = req_headers
             .get(http::header::IF_NONE_MATCH)
@@ -2556,10 +2588,9 @@ async fn execute_preload_job(
                 .fetch_add(1, Ordering::Relaxed);
         }
         Ok(PreloadFetchResult::NotFound) => {
-            cache.record_negative_404(
-                &job.cache_key,
-                job.requires_auth || job.bearer_token.is_some(),
-            );
+            // Do NOT poison the client-facing `negative_404` cache from background preloader
+            // requests (which may race uploads or use stale tokens). The preloader's own `recent`
+            // deduplication map (`PRELOAD_RECENT_TTL`) already suppresses repeated background fetches.
             metrics
                 .media_preload_skipped_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -2736,6 +2767,17 @@ pub fn is_cacheable_media_headers(headers: &HeaderMap, max_bytes: usize) -> bool
         return false;
     }
     true
+}
+
+/// Validates that an upstream `/download` fallback response is a safe bounded image (`image/*`,
+/// `<= MAX_THUMBNAIL_FALLBACK_BYTES`, unencoded/identity) before serving it for a `404` thumbnail.
+pub fn is_fallback_image_headers(headers: &HeaderMap) -> bool {
+    let is_image = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|ct| ct.len() >= 6 && ct[..6].eq_ignore_ascii_case("image/"));
+    is_image && is_cacheable_media_headers(headers, MAX_THUMBNAIL_FALLBACK_BYTES)
 }
 
 pub fn extract_cache_meta_headers(headers: &HeaderMap) -> (String, Option<String>, Option<String>) {

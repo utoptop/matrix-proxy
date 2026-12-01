@@ -92,9 +92,14 @@ impl PublicContext {
         }
     }
 
-    /// Precomputes a static `PublicContext` once per profile when `matrix_proxy_public_url` is configured,
-    /// avoiding all per-request `Url` cloning and origin string allocations on the hot path.
+    /// Precomputes a static `PublicContext` once per profile when `matrix_proxy_public_url` is configured
+    /// for a single concrete host (multi-host or wildcard web profiles infer the active host dynamically).
     pub fn from_profile_static(profile: &ProxyProfile) -> Option<Self> {
+        let has_dynamic_hosts = profile.route_hosts.len() > 1
+            || profile.route_hosts.iter().any(|h| h.starts_with("*."));
+        if has_dynamic_hosts && profile.mode.is_web() {
+            return None;
+        }
         profile
             .matrix_proxy_public_url
             .clone()
@@ -102,10 +107,23 @@ impl PublicContext {
     }
 
     pub fn from_request(profile: &ProxyProfile, client: &ClientInfo, headers: &HeaderMap) -> Self {
-        let matrix_base = profile
-            .matrix_proxy_public_url
-            .clone()
-            .unwrap_or_else(|| infer_public_url(client, headers));
+        let matrix_base = if profile.mode.is_web() {
+            let has_dynamic_hosts = profile.route_hosts.len() > 1
+                || profile.route_hosts.iter().any(|h| h.starts_with("*."));
+            if has_dynamic_hosts {
+                infer_public_url(client, headers)
+            } else {
+                profile
+                    .matrix_proxy_public_url
+                    .clone()
+                    .unwrap_or_else(|| infer_public_url(client, headers))
+            }
+        } else {
+            profile
+                .matrix_proxy_public_url
+                .clone()
+                .unwrap_or_else(|| infer_public_url(client, headers))
+        };
         Self::from_matrix_base(profile, matrix_base)
     }
 

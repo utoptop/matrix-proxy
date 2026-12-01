@@ -130,6 +130,16 @@ pub async fn proxy_websocket(
     }
 
     apply_upstream_client_ip_headers(&mut out_headers, client, profile.upstream.client_ip_mode);
+    if profile.mode.is_web() {
+        for (k, v) in &profile.web.upstream_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                out_headers.insert(name, val);
+            }
+        }
+    }
 
     let mut upstream_req = Request::builder()
         .method(req.method().clone())
@@ -492,7 +502,7 @@ fn cached_webpki_root_store() -> Arc<rustls::RootCertStore> {
 
 fn shared_tls_session_cache() -> Arc<rustls::client::ClientSessionMemoryCache> {
     static CACHE: OnceLock<Arc<rustls::client::ClientSessionMemoryCache>> = OnceLock::new();
-    Arc::clone(CACHE.get_or_init(|| Arc::new(rustls::client::ClientSessionMemoryCache::new(1024))))
+    Arc::clone(CACHE.get_or_init(|| Arc::new(rustls::client::ClientSessionMemoryCache::new(256))))
 }
 
 /// Builds an owned `rustls::ClientConfig` sharing one process-wide `webpki` root certificate store

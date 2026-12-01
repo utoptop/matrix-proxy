@@ -7,9 +7,11 @@ use crate::discovery::{DiscoveryManager, ResolvedUpstreams};
 use crate::dns::global_dns_resolver;
 use crate::media_cache::{
     CacheKey, CompactMeta, IMMUTABLE_MEDIA_CACHE_CONTROL, InFlightGuard, InFlightOutcome,
-    MAX_PRELOAD_SCAN_RAW_BYTES, MediaCache, MediaCacheTeeStream, MediaPreloader, MediaRouteInfo,
-    PreloadScanTeeStream, build_compact_meta_from_headers, extract_bearer_token,
-    is_cacheable_media_headers, is_preload_scan_path, parse_matrix_media_route,
+    MAX_PRELOAD_SCAN_RAW_BYTES, MAX_THUMBNAIL_FALLBACK_BYTES, MediaCache, MediaCacheTeeStream,
+    MediaPreloader, MediaRouteInfo, NO_STORE_CACHE_CONTROL, PreloadScanTeeStream,
+    build_compact_meta_from_headers, cache_key_for_download, extract_bearer_token,
+    is_cacheable_media_headers, is_fallback_image_headers, is_preload_scan_path,
+    parse_matrix_media_route,
 };
 use crate::metrics::ProxyMetrics;
 use crate::ppv2_client::{Ppv2Client, maybe_gunzip};
@@ -110,13 +112,14 @@ struct SharedClientKey {
 #[derive(Clone)]
 struct SharedClientBundle {
     stream_client: reqwest::Client,
-    rewrite_client: reqwest::Client,
-    well_known_client: reqwest::Client,
+    rewrite_client: Option<reqwest::Client>,
+    well_known_client: Option<reqwest::Client>,
     ws_tls_config: Arc<rustls::ClientConfig>,
 }
 
 /// Deduplicates `reqwest::Client` pools and TLS configs across profiles sharing identical outbound
-/// transport settings (e.g., 4 profiles on one listener share 3 pools instead of creating 12).
+/// transport settings. Generic `mode = "web"` profiles allocate ONLY `stream_client` (zero unused
+/// rewrite/well-known pools!), drastically reducing idle memory footprint.
 #[derive(Default)]
 struct ClientPoolRegistry {
     bundles: AHashMap<SharedClientKey, SharedClientBundle>,
@@ -128,6 +131,9 @@ impl ClientPoolRegistry {
         server: &ServerConfig,
         profile: &ProxyProfile,
     ) -> Result<SharedClientBundle> {
+        let needs_matrix_clients = !profile.mode.is_web();
+        let needs_well_known_client =
+            needs_matrix_clients && profile.upstream.upstream_matrix_server_name.is_some();
         let key = SharedClientKey {
             outbound_proxy: profile.upstream.outbound_proxy.clone(),
             outbound_proxy_direct: profile.upstream.outbound_proxy_direct,
@@ -136,13 +142,27 @@ impl ClientPoolRegistry {
             request_timeout_secs: profile.upstream.request_timeout_secs,
             danger_accept_invalid_certs: profile.upstream.danger_accept_invalid_certs,
         };
-        if let Some(existing) = self.bundles.get(&key) {
+        if let Some(existing) = self.bundles.get_mut(&key) {
+            if needs_matrix_clients && existing.rewrite_client.is_none() {
+                existing.rewrite_client = Some(build_http_client(server, profile, true, false)?);
+            }
+            if needs_well_known_client && existing.well_known_client.is_none() {
+                existing.well_known_client = Some(build_http_client(server, profile, true, true)?);
+            }
             return Ok(existing.clone());
         }
         let bundle = SharedClientBundle {
             stream_client: build_http_client(server, profile, false, false)?,
-            rewrite_client: build_http_client(server, profile, true, false)?,
-            well_known_client: build_http_client(server, profile, true, true)?,
+            rewrite_client: if needs_matrix_clients {
+                Some(build_http_client(server, profile, true, false)?)
+            } else {
+                None
+            },
+            well_known_client: if needs_well_known_client {
+                Some(build_http_client(server, profile, true, true)?)
+            } else {
+                None
+            },
             ws_tls_config: build_client_tls_config(
                 profile.upstream.danger_accept_invalid_certs,
                 &[b"http/1.1".as_slice()],
@@ -157,11 +177,14 @@ pub struct ProxyInstance {
     pub profile: Arc<ProxyProfile>,
     /// Precomputed `PublicContext` when `matrix_proxy_public_url` is configured (zero allocs per request).
     pub static_public_ctx: Option<PublicContext>,
-    pub discovery: Arc<DiscoveryManager>,
+    /// Matrix discovery manager (allocated ONLY for `ProxyMode::Matrix` profiles).
+    pub discovery: Option<Arc<DiscoveryManager>>,
+    /// Precomputed static upstream descriptor for `ProxyMode::Web` profiles (~2ns Arc borrow, zero locks).
+    pub web_upstreams: Option<Arc<ResolvedUpstreams>>,
     /// Streaming HTTP client (preserves upstream Content-Encoding byte-for-byte).
     pub stream_client: reqwest::Client,
-    /// Rewriting HTTP client (auto-decompresses gzip/br/deflate for JSON/HTML rewriting).
-    pub rewrite_client: reqwest::Client,
+    /// Rewriting HTTP client (auto-decompresses gzip/br/deflate for Matrix Auth JSON/HTML rewriting).
+    pub rewrite_client: Option<reqwest::Client>,
     /// Native Hyper + Rustls HTTP/2+HTTP/1.1 client with outbound PROXY Protocol v2.
     pub ppv2_client: Option<Arc<Ppv2Client>>,
     /// Cached Rustls ClientConfig for WebSocket tunnels (HTTP/1.1 ALPN).
@@ -207,14 +230,52 @@ impl ProxyInstance {
             None
         };
 
-        let discovery = Arc::new(DiscoveryManager::new(
-            Arc::clone(&profile),
-            bundle.rewrite_client.clone(),
-            bundle.well_known_client,
-            ppv2_client.clone(),
-        ));
+        let (discovery, web_upstreams) = if profile.mode.is_web() {
+            let upstream_raw = profile
+                .upstream
+                .upstream_matrix_server_url
+                .as_deref()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("web profile '{}' missing upstream_url", profile.name)
+                })?;
+            let upstream_url = Url::parse(upstream_raw).with_context(|| {
+                format!(
+                    "invalid upstream_url '{upstream_raw}' in web profile '{}'",
+                    profile.name
+                )
+            })?;
+            (
+                None,
+                Some(Arc::new(ResolvedUpstreams::new(
+                    upstream_url,
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                ))),
+            )
+        } else {
+            let rw_client = bundle
+                .rewrite_client
+                .clone()
+                .unwrap_or_else(|| bundle.stream_client.clone());
+            let wk_client = bundle
+                .well_known_client
+                .clone()
+                .unwrap_or_else(|| rw_client.clone());
+            (
+                Some(Arc::new(DiscoveryManager::new(
+                    Arc::clone(&profile),
+                    rw_client,
+                    wk_client,
+                    ppv2_client.clone(),
+                ))),
+                None,
+            )
+        };
 
-        let preloader = if profile.media.cache_enabled
+        let preloader = if !profile.mode.is_web()
+            && profile.media.cache_enabled
             && profile.media.preload_enabled
             && let (Some(cache), Some(m)) = (media_cache, metrics)
         {
@@ -233,12 +294,34 @@ impl ProxyInstance {
             profile,
             static_public_ctx,
             discovery,
+            web_upstreams,
             stream_client: bundle.stream_client,
             rewrite_client: bundle.rewrite_client,
             ppv2_client,
             ws_tls_config: bundle.ws_tls_config,
             preloader,
         }))
+    }
+
+    pub async fn resolve_upstreams(&self) -> Result<Arc<ResolvedUpstreams>> {
+        if let Some(web) = &self.web_upstreams {
+            return Ok(Arc::clone(web));
+        }
+        self.discovery
+            .as_ref()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing discovery manager for profile '{}'",
+                    self.profile.name
+                )
+            })?
+            .get_upstreams()
+            .await
+    }
+
+    #[inline]
+    pub fn rewrite_client(&self) -> &reqwest::Client {
+        self.rewrite_client.as_ref().unwrap_or(&self.stream_client)
     }
 
     /// Zero-allocation borrow of precomputed `PublicContext` when `matrix_proxy_public_url` is set.
@@ -394,13 +477,21 @@ impl ListenerState {
         }))
     }
 
-    /// Concurrently warms up discovery across all profiles on this listener (bounded per-profile timeout
-    /// so one unreachable optional upstream never stalls startup or hot reload).
+    /// Concurrently warms up discovery (Matrix) and async DNS cache (Matrix & Web) across all profiles
+    /// on this listener (bounded per-profile timeout so one unreachable upstream never stalls startup).
     pub async fn warm_up_discovery(&self) -> Result<()> {
         let futs = self.vhost.instances().iter().map(|inst| async move {
+            if let Some(web) = &inst.web_upstreams {
+                if let Some(host) = web.matrix_url.host_str() {
+                    global_dns_resolver().prewarm(host);
+                }
+                return Ok(());
+            }
+            let Some(discovery) = &inst.discovery else {
+                return Ok(());
+            };
             let res =
-                tokio::time::timeout(Duration::from_secs(10), inst.discovery.initial_resolve())
-                    .await;
+                tokio::time::timeout(Duration::from_secs(10), discovery.initial_resolve()).await;
             match res {
                 Ok(Ok(resolved)) => {
                     // Pre-warm in-process DNS cache for both Matrix & Auth origins and prime an
@@ -509,9 +600,9 @@ fn build_http_client(
         .pool_idle_timeout(Duration::from_secs(server.pool_idle_timeout_secs))
         .tcp_nodelay(server.tcp_nodelay)
         .http2_adaptive_window(true)
-        .http2_initial_stream_window_size(1024 * 1024)
-        .http2_initial_connection_window_size(4 * 1024 * 1024)
-        .http2_max_frame_size(32 * 1024)
+        .http2_initial_stream_window_size(256 * 1024)
+        .http2_initial_connection_window_size(1024 * 1024)
+        .http2_max_frame_size(16 * 1024)
         .http2_keep_alive_interval(Duration::from_secs(15))
         .http2_keep_alive_timeout(Duration::from_secs(8))
         .http2_keep_alive_while_idle(true);
@@ -658,7 +749,7 @@ async fn handle_request(
             return denied;
         }
         if let Some(inst) = state.vhost.resolve(req_host)
-            && let Ok(upstreams) = inst.discovery.get_upstreams().await
+            && let Ok(upstreams) = inst.resolve_upstreams().await
         {
             let public = inst.resolve_public_context(&client, req.headers());
             return handle_profile_info(&state, &live.metrics, &inst, &public, &upstreams, &client);
@@ -737,7 +828,7 @@ async fn handle_request(
         );
     };
 
-    let upstreams = match inst.discovery.get_upstreams().await {
+    let upstreams = match inst.resolve_upstreams().await {
         Ok(u) => u,
         Err(err) => {
             live.metrics
@@ -746,12 +837,12 @@ async fn handle_request(
             error!(
                 profile = %inst.profile.name,
                 error = %format!("{err:#}"),
-                "failed to resolve upstream Matrix/Auth endpoints"
+                "failed to resolve upstream service endpoints"
             );
             return json_error(
                 StatusCode::BAD_GATEWAY,
                 "M_UNKNOWN",
-                "Failed to resolve upstream Matrix/Auth service",
+                "Failed to resolve upstream service",
             );
         }
     };
@@ -782,6 +873,7 @@ async fn handle_request(
                 "status": "ok",
                 "service": "matrix-proxy",
                 "profile": inst.profile.name,
+                "mode": inst.profile.mode,
                 "version": env!("CARGO_PKG_VERSION"),
             }),
             false,
@@ -801,10 +893,13 @@ async fn handle_request(
             let rewriter = RewriteEngine::new(&inst.profile, &public, &upstreams);
             let doc = rewriter.build_well_known_client();
             let mut resp = json_response(StatusCode::OK, &doc, true);
-            resp.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                cache_control_header(inst.discovery.cache_ttl().as_secs()),
-            );
+            let ttl_secs = inst
+                .discovery
+                .as_ref()
+                .map(|d| d.cache_ttl().as_secs())
+                .unwrap_or(60);
+            resp.headers_mut()
+                .insert(http::header::CACHE_CONTROL, cache_control_header(ttl_secs));
             resp
         }
 
@@ -882,6 +977,27 @@ async fn handle_request(
             )
             .await
         }
+
+        RouteTarget::Web {
+            upstream_path_and_query,
+        } => {
+            // Generic HTTPS/HTTP web reverse-proxy: forward ALL HTTP methods (including OPTIONS)
+            // verbatim to the upstream web server with zero Matrix CORS interception or buffering.
+            let target_url =
+                build_upstream_target_url(&upstreams.matrix_url, &upstream_path_and_query);
+            forward_request(
+                &state,
+                &inst,
+                &public,
+                &upstreams,
+                &client,
+                req,
+                target_url,
+                ForwardKind::Web,
+                false,
+            )
+            .await
+        }
     }
 }
 
@@ -932,20 +1048,38 @@ fn handle_listener_summary_info(
         .instances()
         .iter()
         .map(|inst| {
-            json!({
-                "name": inst.profile.name,
-                "route_hosts": inst.profile.route_hosts,
-                "default": inst.profile.is_default,
-                "matrix_proxy_public_url": inst.profile.matrix_proxy_public_url.as_ref().map(normalized_base_url),
-                "outbound_proxy": inst.profile.upstream.outbound_proxy.as_deref().map(redact_proxy_url),
-                "auth_proxy_mode": inst.profile.discovery.auth_proxy_mode,
-                "matrix_rtc": inst.profile.matrix_rtc.info_json(),
-                "media_cache": inst.profile.media.cache_enabled,
-                "media_preload": inst.profile.media.preload_enabled,
-                "upstream_matrix_proxy_protocol": inst.profile.matrix_proxy_protocol(),
-                "upstream_auth_proxy_protocol": inst.profile.auth_proxy_protocol(),
-                "client_ip_mode": inst.profile.upstream.client_ip_mode,
-            })
+            if inst.profile.mode.is_web() {
+                json!({
+                    "name": inst.profile.name,
+                    "mode": inst.profile.mode,
+                    "route_hosts": inst.profile.route_hosts,
+                    "default": inst.profile.is_default,
+                    "public_url": inst.profile.matrix_proxy_public_url.as_ref().map(normalized_base_url),
+                    "upstream_url": inst.profile.upstream.upstream_matrix_server_url,
+                    "preserve_host": inst.profile.web.preserve_host,
+                    "rewrite_redirects": inst.profile.web.rewrite_redirects,
+                    "rewrite_cookies": inst.profile.web.rewrite_cookies,
+                    "outbound_proxy": inst.profile.upstream.outbound_proxy.as_deref().map(redact_proxy_url),
+                    "upstream_proxy_protocol": inst.profile.matrix_proxy_protocol(),
+                    "client_ip_mode": inst.profile.upstream.client_ip_mode,
+                })
+            } else {
+                json!({
+                    "name": inst.profile.name,
+                    "mode": inst.profile.mode,
+                    "route_hosts": inst.profile.route_hosts,
+                    "default": inst.profile.is_default,
+                    "matrix_proxy_public_url": inst.profile.matrix_proxy_public_url.as_ref().map(normalized_base_url),
+                    "outbound_proxy": inst.profile.upstream.outbound_proxy.as_deref().map(redact_proxy_url),
+                    "auth_proxy_mode": inst.profile.discovery.auth_proxy_mode,
+                    "matrix_rtc": inst.profile.matrix_rtc.info_json(),
+                    "media_cache": inst.profile.media.cache_enabled,
+                    "media_preload": inst.profile.media.preload_enabled,
+                    "upstream_matrix_proxy_protocol": inst.profile.matrix_proxy_protocol(),
+                    "upstream_auth_proxy_protocol": inst.profile.auth_proxy_protocol(),
+                    "client_ip_mode": inst.profile.upstream.client_ip_mode,
+                })
+            }
         })
         .collect();
 
@@ -981,6 +1115,31 @@ fn handle_profile_info(
     upstreams: &ResolvedUpstreams,
     client: &ClientInfo,
 ) -> Response<Body> {
+    if inst.profile.mode.is_web() {
+        let body = json!({
+            "service": "matrix-proxy",
+            "version": env!("CARGO_PKG_VERSION"),
+            "profile": inst.profile.name,
+            "mode": inst.profile.mode,
+            "route_hosts": inst.profile.route_hosts,
+            "inbound_proxy_protocol": state.plan.inbound_proxy_protocol,
+            "seen_client_ip": client.client_ip.to_string(),
+            "runtime": runtime_metrics_json(state, metrics),
+            "public": {
+                "public_url": normalized_base_url(&public.matrix_base),
+            },
+            "upstream": {
+                "upstream_url": normalized_base_url(&upstreams.matrix_url),
+                "outbound_proxy": inst.profile.upstream.outbound_proxy.as_deref().map(redact_proxy_url),
+                "outbound_no_proxy": inst.profile.upstream.outbound_no_proxy,
+                "client_ip_mode": inst.profile.upstream.client_ip_mode,
+                "upstream_proxy_protocol": inst.profile.matrix_proxy_protocol(),
+            },
+            "web": inst.profile.web,
+        });
+        return json_response(StatusCode::OK, &body, false);
+    }
+
     let media_cache_info = state
         .media_cache
         .as_ref()
@@ -991,6 +1150,7 @@ fn handle_profile_info(
         "service": "matrix-proxy",
         "version": env!("CARGO_PKG_VERSION"),
         "profile": inst.profile.name,
+        "mode": inst.profile.mode,
         "route_hosts": inst.profile.route_hosts,
         "inbound_proxy_protocol": state.plan.inbound_proxy_protocol,
         "seen_client_ip": client.client_ip.to_string(),
@@ -1039,10 +1199,13 @@ fn build_rewritten_metadata_response(
     let rewriter = RewriteEngine::new(&inst.profile, public, upstreams);
     let rewritten = rewriter.rewrite_auth_metadata(raw_doc);
     let mut resp = json_response(StatusCode::OK, &rewritten, true);
-    resp.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        cache_control_header(inst.discovery.cache_ttl().as_secs()),
-    );
+    let ttl_secs = inst
+        .discovery
+        .as_ref()
+        .map(|d| d.cache_ttl().as_secs())
+        .unwrap_or(60);
+    resp.headers_mut()
+        .insert(http::header::CACHE_CONTROL, cache_control_header(ttl_secs));
     resp
 }
 
@@ -1054,8 +1217,11 @@ async fn handle_auth_metadata(
     requested_path: &str,
     req_headers: &HeaderMap,
 ) -> Response<Body> {
+    let Some(discovery) = &inst.discovery else {
+        return json_error(StatusCode::NOT_FOUND, "M_NOT_FOUND", "Not a Matrix profile");
+    };
     let cache_key = format!("auth_meta:{requested_path}");
-    let stale_fallback = match inst.discovery.cached_metadata(&cache_key) {
+    let stale_fallback = match discovery.cached_metadata(&cache_key) {
         Some((doc, true)) => {
             return build_rewritten_metadata_response(inst, public, upstreams, doc);
         }
@@ -1064,10 +1230,9 @@ async fn handle_auth_metadata(
     };
 
     // Singleflight: coalesce concurrent cache-miss metadata fetches into one upstream probe.
-    let _refresh_guard = inst.discovery.metadata_refresh_lock().lock().await;
-    if let Some((doc, true)) = inst.discovery.cached_metadata(&cache_key) {
-        let fresh_upstreams = inst
-            .discovery
+    let _refresh_guard = discovery.metadata_refresh_lock().lock().await;
+    if let Some((doc, true)) = discovery.cached_metadata(&cache_key) {
+        let fresh_upstreams = discovery
             .get_upstreams()
             .await
             .unwrap_or_else(|_| Arc::new(upstreams.clone()));
@@ -1124,11 +1289,9 @@ async fn handle_auth_metadata(
             Ok((status, body_bytes, content_type)) if status.is_success() => {
                 match serde_json::from_slice::<Value>(&body_bytes) {
                     Ok(json_val) => {
-                        inst.discovery.observe_auth_metadata(&json_val);
-                        inst.discovery
-                            .store_metadata(cache_key.clone(), json_val.clone());
-                        let fresh_upstreams = inst
-                            .discovery
+                        discovery.observe_auth_metadata(&json_val);
+                        discovery.store_metadata(cache_key.clone(), json_val.clone());
+                        let fresh_upstreams = discovery
                             .get_upstreams()
                             .await
                             .unwrap_or_else(|_| Arc::new(upstreams.clone()));
@@ -1188,8 +1351,11 @@ async fn handle_oidc_discovery(
     upstream_path: &str,
     req_headers: &HeaderMap,
 ) -> Response<Body> {
+    let Some(discovery) = &inst.discovery else {
+        return json_error(StatusCode::NOT_FOUND, "M_NOT_FOUND", "Not a Matrix profile");
+    };
     let cache_key = format!("oidc:{upstream_path}");
-    let stale_fallback = match inst.discovery.cached_metadata(&cache_key) {
+    let stale_fallback = match discovery.cached_metadata(&cache_key) {
         Some((doc, true)) => {
             return build_rewritten_metadata_response(inst, public, upstreams, doc);
         }
@@ -1197,10 +1363,9 @@ async fn handle_oidc_discovery(
         None => None,
     };
 
-    let _refresh_guard = inst.discovery.metadata_refresh_lock().lock().await;
-    if let Some((doc, true)) = inst.discovery.cached_metadata(&cache_key) {
-        let fresh_upstreams = inst
-            .discovery
+    let _refresh_guard = discovery.metadata_refresh_lock().lock().await;
+    if let Some((doc, true)) = discovery.cached_metadata(&cache_key) {
+        let fresh_upstreams = discovery
             .get_upstreams()
             .await
             .unwrap_or_else(|_| Arc::new(upstreams.clone()));
@@ -1216,10 +1381,9 @@ async fn handle_oidc_discovery(
         Ok((status, body_bytes, content_type)) if status.is_success() => {
             match serde_json::from_slice::<Value>(&body_bytes) {
                 Ok(json_val) => {
-                    inst.discovery.observe_auth_metadata(&json_val);
-                    inst.discovery.store_metadata(cache_key, json_val.clone());
-                    let fresh_upstreams = inst
-                        .discovery
+                    discovery.observe_auth_metadata(&json_val);
+                    discovery.store_metadata(cache_key, json_val.clone());
+                    let fresh_upstreams = discovery
                         .get_upstreams()
                         .await
                         .unwrap_or_else(|_| Arc::new(upstreams.clone()));
@@ -1303,7 +1467,7 @@ async fn fetch_metadata_json(
     }
 
     let mut builder = inst
-        .rewrite_client
+        .rewrite_client()
         .get(url.clone())
         .timeout(Duration::from_secs(15))
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
@@ -1326,6 +1490,7 @@ async fn fetch_metadata_json(
 enum ForwardKind {
     Matrix,
     Auth,
+    Web,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1342,16 +1507,25 @@ async fn forward_request(
 ) -> Response<Body> {
     let server_cfg = &state.runtime.server;
     let rewriter = RewriteEngine::new(&inst.profile, public, upstreams);
-    let (outbound_pp, host_override) = match kind {
+    let (outbound_pp, host_override_owned): (ProxyProtocol, Option<String>) = match kind {
         ForwardKind::Matrix => (
             inst.profile.matrix_proxy_protocol(),
-            inst.profile.upstream.upstream_matrix_host_header.as_deref(),
+            inst.profile.upstream.upstream_matrix_host_header.clone(),
         ),
         ForwardKind::Auth => (
             inst.profile.auth_proxy_protocol(),
-            inst.profile.upstream.upstream_auth_host_header.as_deref(),
+            inst.profile.upstream.upstream_auth_host_header.clone(),
         ),
+        ForwardKind::Web => {
+            let host_ov = if inst.profile.web.preserve_host {
+                extract_request_host(client, req.headers()).map(ToString::to_string)
+            } else {
+                inst.profile.upstream.upstream_matrix_host_header.clone()
+            };
+            (inst.profile.matrix_proxy_protocol(), host_ov)
+        }
     };
+    let host_override = host_override_owned.as_deref();
 
     if is_websocket_upgrade(req.headers()) {
         return match proxy_websocket(
@@ -1463,11 +1637,17 @@ async fn forward_request(
                 }
             }
             if cache.is_negatively_cached(&key, caller_verified) {
-                state
-                    .metrics
-                    .media_cache_negative_hits_total
-                    .fetch_add(1, Ordering::Relaxed);
-                return MediaCache::build_negative_404_response(&parts.method);
+                return serve_negative_or_thumbnail_fallback(
+                    cache,
+                    &state.metrics,
+                    &inst.profile,
+                    route,
+                    &upstreams.matrix_origin,
+                    caller_verified,
+                    &parts.method,
+                    &parts.headers,
+                )
+                .await;
             }
         }
 
@@ -1510,11 +1690,17 @@ async fn forward_request(
                                 return resp;
                             }
                         } else if cache.is_negatively_cached(&key, caller_verified) {
-                            state
-                                .metrics
-                                .media_cache_negative_hits_total
-                                .fetch_add(1, Ordering::Relaxed);
-                            return MediaCache::build_negative_404_response(&parts.method);
+                            return serve_negative_or_thumbnail_fallback(
+                                cache,
+                                &state.metrics,
+                                &inst.profile,
+                                route,
+                                &upstreams.matrix_origin,
+                                caller_verified,
+                                &parts.method,
+                                &parts.headers,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -1578,6 +1764,16 @@ async fn forward_request(
         client,
         inst.profile.upstream.client_ip_mode,
     );
+    if kind == ForwardKind::Web {
+        for (k, v) in &inst.profile.web.upstream_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                out_headers.insert(name, val);
+            }
+        }
+    }
 
     let has_body = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
         || parts
@@ -1590,7 +1786,7 @@ async fn forward_request(
         || parts.headers.contains_key(http::header::TRANSFER_ENCODING);
 
     let req_method = parts.method.clone();
-    let media_ctx = MediaResponseContext {
+    let mut media_ctx = MediaResponseContext {
         inst,
         media_cache: profile_media_cache,
         upstream_matrix_url: &upstreams.matrix_url,
@@ -1660,6 +1856,22 @@ async fn forward_request(
             }
         };
 
+        if upstream_resp.status() == StatusCode::NOT_FOUND
+            && kind == ForwardKind::Matrix
+            && let Some(fallback_resp) = try_thumbnail_404_download_fallback(
+                state,
+                &rewriter,
+                public,
+                &parts.headers,
+                outbound_pp,
+                host_override,
+                &mut media_ctx,
+            )
+            .await
+        {
+            return fallback_resp;
+        }
+
         return finish_hyper_response(
             server_cfg,
             &rewriter,
@@ -1675,7 +1887,7 @@ async fn forward_request(
 
     // Path B: Standard HTTP/HTTPS upstream via tuned Reqwest connection pool.
     let http_client = if should_maybe_rewrite_body {
-        &inst.rewrite_client
+        inst.rewrite_client()
     } else {
         &inst.stream_client
     };
@@ -1714,6 +1926,22 @@ async fn forward_request(
             );
         }
     };
+
+    if upstream_resp.status() == StatusCode::NOT_FOUND
+        && kind == ForwardKind::Matrix
+        && let Some(fallback_resp) = try_thumbnail_404_download_fallback(
+            state,
+            &rewriter,
+            public,
+            &parts.headers,
+            outbound_pp,
+            host_override,
+            &mut media_ctx,
+        )
+        .await
+    {
+        return fallback_resp;
+    }
 
     finish_reqwest_response(
         server_cfg,
@@ -1763,15 +1991,394 @@ enum ResponseStreamHook {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaCacheControl {
+    PassThrough,
+    Immutable,
+    NoStore,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_negative_or_thumbnail_fallback(
+    cache: &Arc<MediaCache>,
+    metrics: &ProxyMetrics,
+    profile: &ProxyProfile,
+    route: &MediaRouteInfo,
+    upstream_origin: &str,
+    caller_verified: bool,
+    method: &Method,
+    req_headers: &HeaderMap,
+) -> Response<Body> {
+    if route.is_thumbnail && profile.media.thumbnail_404_fallback {
+        let dl_key = cache_key_for_download(
+            &profile.name,
+            upstream_origin,
+            &route.server_name,
+            &route.media_id,
+        );
+        if let Some(dl_hit) = cache.lookup(&dl_key, caller_verified)
+            && dl_hit.meta().is_fallback_image()
+        {
+            let is_ram = dl_hit.is_ram();
+            let tag = if is_ram {
+                "FALLBACK-HIT-RAM"
+            } else {
+                "FALLBACK-HIT-DISK"
+            };
+            if let Ok(resp) = cache
+                .build_hit_response_with_tag(&dl_key, dl_hit, method, req_headers, tag)
+                .await
+            {
+                if is_ram {
+                    metrics
+                        .media_cache_hits_ram_total
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    metrics
+                        .media_cache_hits_disk_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return resp;
+            }
+        }
+    }
+    metrics
+        .media_cache_negative_hits_total
+        .fetch_add(1, Ordering::Relaxed);
+    MediaCache::build_negative_404_response(method)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_thumbnail_404_download_fallback(
+    state: &ListenerState,
+    rewriter: &RewriteEngine<'_>,
+    public: &PublicContext,
+    req_headers: &HeaderMap,
+    outbound_pp: ProxyProtocol,
+    host_override: Option<&str>,
+    ctx: &mut MediaResponseContext<'_>,
+) -> Option<Response<Body>> {
+    let route = ctx.media_route.as_ref()?;
+    if !route.is_thumbnail
+        || ctx.has_range_request
+        || !ctx.inst.profile.media.thumbnail_404_fallback
+        || (route.requires_auth() && ctx.bearer_token.is_none())
+    {
+        return None;
+    }
+
+    let requires_auth = route.requires_auth() || ctx.bearer_token.is_some();
+    let caller_verified = ctx
+        .media_cache
+        .zip(ctx.bearer_token.as_deref())
+        .is_some_and(|(c, t)| c.is_token_verified(&ctx.inst.profile.name, t));
+    let dl_key = cache_key_for_download(
+        &ctx.inst.profile.name,
+        ctx.upstream_matrix_origin,
+        &route.server_name,
+        &route.media_id,
+    );
+
+    if let (Some(cache), Some(thumb_key)) = (ctx.media_cache, ctx.cache_key.as_ref()) {
+        // Record short-TTL (30s) negative cache for the broken thumbnail key so retries serve
+        // cached fallback (or instant NEG-404) while allowing recovery once upstream is fixed.
+        cache.record_negative_404(thumb_key, requires_auth);
+
+        // 1. Instant <0.1ms L1/L2 cache hit on `/download` if already cached.
+        if (!route.requires_auth() || caller_verified)
+            && let Some(dl_hit) = cache.lookup(&dl_key, caller_verified)
+            && dl_hit.meta().is_fallback_image()
+        {
+            let is_ram = dl_hit.is_ram();
+            let tag = if is_ram {
+                "FALLBACK-HIT-RAM"
+            } else {
+                "FALLBACK-HIT-DISK"
+            };
+            if let Ok(resp) = cache
+                .build_hit_response_with_tag(&dl_key, dl_hit, ctx.method, req_headers, tag)
+                .await
+            {
+                if is_ram {
+                    state
+                        .metrics
+                        .media_cache_hits_ram_total
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    state
+                        .metrics
+                        .media_cache_hits_disk_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return Some(resp);
+            }
+        }
+
+        // 2. Skip upstream `/download` probe if `/download` is already negatively cached.
+        if cache.has_any_negative_404(&dl_key) {
+            return None;
+        }
+    }
+
+    // 3. Bounded upstream `/download` probe (<= 10s timeout, image/* only, <= 4 MiB).
+    let dl_url = build_upstream_target_url(
+        ctx.upstream_matrix_url,
+        &route.full_download_upstream_path(),
+    );
+    let mut fb_headers = HeaderMap::with_capacity(6);
+    fb_headers.insert(
+        http::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    if let Some(ua) = req_headers.get(http::header::USER_AGENT) {
+        fb_headers.insert(http::header::USER_AGENT, ua.clone());
+    }
+    if let Some(token) = &ctx.bearer_token
+        && let Ok(hv) = HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        fb_headers.insert(http::header::AUTHORIZATION, hv);
+    }
+    apply_upstream_client_ip_headers(
+        &mut fb_headers,
+        ctx.client,
+        ctx.inst.profile.upstream.client_ip_mode,
+    );
+
+    let fb_timeout = if ctx.inst.profile.upstream.request_timeout_secs == 0 {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs(ctx.inst.profile.upstream.request_timeout_secs.min(10))
+    };
+    let is_head = *ctx.method == Method::HEAD;
+
+    if outbound_pp.is_enabled()
+        && let Some(ppv2) = &ctx.inst.ppv2_client
+    {
+        let Ok(Ok(fb_resp)) = tokio::time::timeout(
+            fb_timeout,
+            ppv2.send_request(
+                ctx.method.clone(),
+                &dl_url,
+                host_override,
+                fb_headers,
+                Body::empty(),
+                outbound_pp,
+                Some(ctx.client.client_socket_addr()),
+            ),
+        )
+        .await
+        else {
+            return None;
+        };
+        return build_thumbnail_fallback_hyper_response(
+            rewriter,
+            public,
+            req_headers,
+            ctx,
+            dl_key,
+            requires_auth,
+            is_head,
+            fb_resp,
+        );
+    }
+
+    let mut req_b = ctx
+        .inst
+        .stream_client
+        .request(ctx.method.clone(), dl_url)
+        .timeout(fb_timeout);
+    if let Some(host_ov) = host_override {
+        req_b = req_b.header(reqwest::header::HOST, host_ov);
+    }
+    for (name, val) in &fb_headers {
+        req_b = req_b.header(name.clone(), val.clone());
+    }
+    let Ok(fb_resp) = req_b.send().await else {
+        return None;
+    };
+    build_thumbnail_fallback_reqwest_response(
+        rewriter,
+        public,
+        req_headers,
+        ctx,
+        dl_key,
+        requires_auth,
+        is_head,
+        fb_resp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_thumbnail_fallback_hyper_response(
+    rewriter: &RewriteEngine<'_>,
+    public: &PublicContext,
+    req_headers: &HeaderMap,
+    ctx: &mut MediaResponseContext<'_>,
+    dl_key: CacheKey,
+    requires_auth: bool,
+    is_head: bool,
+    fb_resp: Response<hyper::body::Incoming>,
+) -> Option<Response<Body>> {
+    let (resp_parts, resp_body) = fb_resp.into_parts();
+    if resp_parts.status == StatusCode::NOT_FOUND {
+        if let Some(cache) = ctx.media_cache {
+            cache.record_negative_404(&dl_key, requires_auth);
+        }
+        return None;
+    }
+    if resp_parts.status != StatusCode::OK || !is_fallback_image_headers(&resp_parts.headers) {
+        return None;
+    }
+    if let (Some(cache), Some(token)) = (ctx.media_cache, ctx.bearer_token.as_deref()) {
+        cache.record_verified_token(&ctx.inst.profile.name, token);
+    }
+
+    let out_builder = build_rewritten_response_headers(
+        StatusCode::OK,
+        &resp_parts.headers,
+        rewriter,
+        public,
+        req_headers,
+        ForwardKind::Matrix,
+        false,
+        MediaCacheControl::Immutable,
+        Some("FALLBACK-DL"),
+    );
+
+    let body = if is_head {
+        Body::empty()
+    } else if let Some(cache) = ctx.media_cache {
+        let max_bytes = MAX_THUMBNAIL_FALLBACK_BYTES.min(cache.max_item_bytes());
+        if is_cacheable_media_headers(&resp_parts.headers, max_bytes) {
+            let content_len_hint = resp_parts
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let meta = build_compact_meta_from_headers(
+                &resp_parts.headers,
+                requires_auth,
+                content_len_hint as u64,
+            );
+            Body::from_stream(MediaCacheTeeStream::new(
+                resp_body.into_data_stream(),
+                Arc::clone(cache),
+                dl_key,
+                meta,
+                max_bytes,
+                content_len_hint,
+                ctx.in_flight_guard.take(),
+            ))
+        } else {
+            Body::new(resp_body)
+        }
+    } else {
+        Body::new(resp_body)
+    };
+
+    out_builder.body(body).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_thumbnail_fallback_reqwest_response(
+    rewriter: &RewriteEngine<'_>,
+    public: &PublicContext,
+    req_headers: &HeaderMap,
+    ctx: &mut MediaResponseContext<'_>,
+    dl_key: CacheKey,
+    requires_auth: bool,
+    is_head: bool,
+    fb_resp: reqwest::Response,
+) -> Option<Response<Body>> {
+    let status = fb_resp.status();
+    if status == StatusCode::NOT_FOUND {
+        if let Some(cache) = ctx.media_cache {
+            cache.record_negative_404(&dl_key, requires_auth);
+        }
+        return None;
+    }
+    if status != StatusCode::OK || !is_fallback_image_headers(fb_resp.headers()) {
+        return None;
+    }
+    if let (Some(cache), Some(token)) = (ctx.media_cache, ctx.bearer_token.as_deref()) {
+        cache.record_verified_token(&ctx.inst.profile.name, token);
+    }
+
+    let (out_builder, tee_info) = {
+        let resp_headers = fb_resp.headers();
+        let out_builder = build_rewritten_response_headers(
+            StatusCode::OK,
+            resp_headers,
+            rewriter,
+            public,
+            req_headers,
+            ForwardKind::Matrix,
+            false,
+            MediaCacheControl::Immutable,
+            Some("FALLBACK-DL"),
+        );
+        let tee_info = if !is_head && let Some(cache) = ctx.media_cache {
+            let max_bytes = MAX_THUMBNAIL_FALLBACK_BYTES.min(cache.max_item_bytes());
+            if is_cacheable_media_headers(resp_headers, max_bytes) {
+                let content_len_hint = resp_headers
+                    .get(http::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let meta = build_compact_meta_from_headers(
+                    resp_headers,
+                    requires_auth,
+                    content_len_hint as u64,
+                );
+                Some((
+                    Arc::clone(cache),
+                    meta,
+                    max_bytes,
+                    content_len_hint,
+                    ctx.in_flight_guard.take(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (out_builder, tee_info)
+    };
+
+    let body = if is_head {
+        Body::empty()
+    } else if let Some((cache, meta, max_bytes, initial_capacity, in_flight)) = tee_info {
+        Body::from_stream(MediaCacheTeeStream::new(
+            fb_resp.bytes_stream(),
+            cache,
+            dl_key,
+            meta,
+            max_bytes,
+            initial_capacity,
+            in_flight,
+        ))
+    } else {
+        Body::from_stream(fb_resp.bytes_stream())
+    };
+
+    out_builder.body(body).ok()
+}
+
 fn prepare_media_and_preload_hook(
     kind: ForwardKind,
     status: StatusCode,
     resp_headers: &HeaderMap,
     do_body_rewrite: bool,
     mut ctx: MediaResponseContext<'_>,
-) -> (bool, Option<&'static str>, ResponseStreamHook) {
+) -> (MediaCacheControl, Option<&'static str>, ResponseStreamHook) {
     if kind != ForwardKind::Matrix {
-        return (false, None, ResponseStreamHook::None);
+        return (
+            MediaCacheControl::PassThrough,
+            None,
+            ResponseStreamHook::None,
+        );
     }
 
     // Track Bearer token validity from any Matrix Client-Server response (zero secrets stored).
@@ -1783,15 +2390,20 @@ fn prepare_media_and_preload_hook(
         }
     }
 
-    if status == StatusCode::NOT_FOUND
-        && let (Some(cache), Some(route), Some(key)) = (
+    if status == StatusCode::NOT_FOUND && ctx.media_route.is_some() {
+        if let (Some(cache), Some(route), Some(key)) = (
             ctx.media_cache,
             ctx.media_route.as_ref(),
             ctx.cache_key.as_ref(),
-        )
-    {
-        cache.record_negative_404(key, route.requires_auth() || ctx.bearer_token.is_some());
-        return (false, Some("MISS-404"), ResponseStreamHook::None);
+        ) {
+            cache.record_negative_404(key, route.requires_auth() || ctx.bearer_token.is_some());
+            return (
+                MediaCacheControl::NoStore,
+                Some("MISS-404"),
+                ResponseStreamHook::None,
+            );
+        }
+        return (MediaCacheControl::NoStore, None, ResponseStreamHook::None);
     }
 
     let is_media_ok = ctx.media_route.is_some() && status == StatusCode::OK;
@@ -1830,7 +2442,7 @@ fn prepare_media_and_preload_hook(
                     content_len_hint as u64,
                 );
                 return (
-                    true,
+                    MediaCacheControl::Immutable,
                     Some("MISS"),
                     ResponseStreamHook::MediaCache {
                         cache: Arc::clone(cache),
@@ -1842,9 +2454,13 @@ fn prepare_media_and_preload_hook(
                     },
                 );
             }
-            return (true, Some("BYPASS"), ResponseStreamHook::None);
+            return (
+                MediaCacheControl::Immutable,
+                Some("BYPASS"),
+                ResponseStreamHook::None,
+            );
         }
-        return (true, None, ResponseStreamHook::None);
+        return (MediaCacheControl::Immutable, None, ResponseStreamHook::None);
     }
 
     if !do_body_rewrite
@@ -1873,7 +2489,7 @@ fn prepare_media_and_preload_hook(
                 .unwrap_or_default()
                 .to_string();
             return (
-                false,
+                MediaCacheControl::PassThrough,
                 None,
                 ResponseStreamHook::PreloadScan {
                     preloader: Arc::clone(preloader),
@@ -1887,7 +2503,11 @@ fn prepare_media_and_preload_hook(
         }
     }
 
-    (false, None, ResponseStreamHook::None)
+    (
+        MediaCacheControl::PassThrough,
+        None,
+        ResponseStreamHook::None,
+    )
 }
 
 const MAX_MATRIX_UIA_REWRITE_BYTES: usize = 64 * 1024;
@@ -2230,10 +2850,11 @@ fn build_rewritten_response_headers(
     req_headers: &HeaderMap,
     kind: ForwardKind,
     do_body_rewrite: bool,
-    immutable_media: bool,
+    media_cache_ctrl: MediaCacheControl,
     media_cache_header: Option<&'static str>,
 ) -> axum::http::response::Builder {
     let is_auth = kind == ForwardKind::Auth;
+    let is_web = kind == ForwardKind::Web;
     let dynamic_resp_hop = collect_connection_headers(resp_headers);
     let mut out_builder = Response::builder().status(status);
     let mut has_acao = false;
@@ -2243,6 +2864,16 @@ fn build_rewritten_response_headers(
             || dynamic_resp_hop
                 .as_ref()
                 .is_some_and(|set| set.contains(name.as_str()))
+        {
+            continue;
+        }
+        if is_web
+            && rewriter
+                .profile
+                .web
+                .response_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(name.as_str()))
         {
             continue;
         }
@@ -2258,15 +2889,22 @@ fn build_rewritten_response_headers(
         {
             continue;
         }
-        if immutable_media
+        if media_cache_ctrl == MediaCacheControl::Immutable
             && (name == http::header::CACHE_CONTROL
                 || name == http::header::ACCEPT_RANGES
                 || name.as_str().eq_ignore_ascii_case("x-matrix-proxy-cache"))
         {
             continue;
         }
+        if media_cache_ctrl == MediaCacheControl::NoStore
+            && (name == http::header::CACHE_CONTROL
+                || name.as_str().eq_ignore_ascii_case("x-matrix-proxy-cache"))
+        {
+            continue;
+        }
 
         if name == http::header::LOCATION
+            && (!is_web || rewriter.profile.web.rewrite_redirects)
             && let Ok(loc) = value.to_str()
         {
             let rewritten = rewriter.rewrite_location_header(loc, is_auth);
@@ -2277,6 +2915,7 @@ fn build_rewritten_response_headers(
         }
 
         if name == http::header::SET_COOKIE
+            && (!is_web || rewriter.profile.web.rewrite_cookies)
             && let Ok(cookie) = value.to_str()
         {
             let rewritten = rewriter.rewrite_set_cookie(cookie, is_auth);
@@ -2286,12 +2925,13 @@ fn build_rewritten_response_headers(
             }
         }
 
-        if (name
-            .as_str()
-            .eq_ignore_ascii_case("content-security-policy")
-            || name
+        if !is_web
+            && (name
                 .as_str()
-                .eq_ignore_ascii_case("content-security-policy-report-only"))
+                .eq_ignore_ascii_case("content-security-policy")
+                || name
+                    .as_str()
+                    .eq_ignore_ascii_case("content-security-policy-report-only"))
             && let Ok(csp) = value.to_str()
         {
             let rewritten = rewriter.rewrite_csp_header(csp);
@@ -2301,7 +2941,7 @@ fn build_rewritten_response_headers(
             }
         }
 
-        if name == http::header::ACCESS_CONTROL_ALLOW_ORIGIN {
+        if !is_web && name == http::header::ACCESS_CONTROL_ALLOW_ORIGIN {
             has_acao = true;
             if let Ok(acao) = value.to_str() {
                 let rewritten = rewriter.rewrite_url_str(acao, is_auth);
@@ -2315,7 +2955,16 @@ fn build_rewritten_response_headers(
         out_builder = out_builder.header(name.clone(), value.clone());
     }
 
-    if kind == ForwardKind::Matrix && !has_acao {
+    if is_web {
+        for (k, v) in &rewriter.profile.web.response_headers {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                out_builder = out_builder.header(name, val);
+            }
+        }
+    } else if kind == ForwardKind::Matrix && !has_acao {
         out_builder = add_matrix_cors_headers(out_builder);
     } else if kind == ForwardKind::Auth
         && !has_acao
@@ -2330,10 +2979,16 @@ fn build_rewritten_response_headers(
             .header(http::header::VARY, "Origin");
     }
 
-    if immutable_media {
-        out_builder = out_builder
-            .header(http::header::CACHE_CONTROL, IMMUTABLE_MEDIA_CACHE_CONTROL)
-            .header(http::header::ACCEPT_RANGES, "bytes");
+    match media_cache_ctrl {
+        MediaCacheControl::Immutable => {
+            out_builder = out_builder
+                .header(http::header::CACHE_CONTROL, IMMUTABLE_MEDIA_CACHE_CONTROL)
+                .header(http::header::ACCEPT_RANGES, "bytes");
+        }
+        MediaCacheControl::NoStore => {
+            out_builder = out_builder.header(http::header::CACHE_CONTROL, NO_STORE_CACHE_CONTROL);
+        }
+        MediaCacheControl::PassThrough => {}
     }
     if let Some(cache_tag) = media_cache_header {
         out_builder = out_builder.header("x-matrix-proxy-cache", cache_tag);

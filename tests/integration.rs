@@ -2813,6 +2813,7 @@ async fn media_cache_short_circuits_repeated_404_not_found_without_hitting_upstr
         merge_upstream_well_known = false
         media_cache = true
         media_preload = false
+        media_thumbnail_404_fallback = false
         "#
     );
 
@@ -2834,7 +2835,7 @@ async fn media_cache_short_circuits_repeated_404_not_found_without_hitting_upstr
         .unwrap();
     assert_eq!(sync_resp.status(), StatusCode::OK);
 
-    // 1. First request misses and hits upstream once (404 -> recorded in negative cache).
+    // 1. First request misses and hits upstream once (404 -> recorded in negative cache with no-store).
     let r1 = app
         .clone()
         .oneshot(
@@ -2852,6 +2853,7 @@ async fn media_cache_short_circuits_repeated_404_not_found_without_hitting_upstr
         r1.headers().get("x-matrix-proxy-cache").unwrap(),
         "MISS-404"
     );
+    assert_eq!(r1.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
     // 2. Repeated retries with valid token short-circuit locally without touching upstream!
@@ -2870,6 +2872,7 @@ async fn media_cache_short_circuits_repeated_404_not_found_without_hitting_upstr
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
         assert_eq!(r.headers().get("x-matrix-proxy-cache").unwrap(), "NEG-404");
+        assert_eq!(r.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
     }
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
@@ -2887,4 +2890,473 @@ async fn media_cache_short_circuits_repeated_404_not_found_without_hitting_upstr
         .unwrap();
     assert_eq!(r_unauth.status(), StatusCode::NOT_FOUND);
     assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+}
+
+async fn spawn_mock_router(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn thumbnail_404_falls_back_to_download_image_and_caches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let thumb_hits = Arc::new(AtomicUsize::new(0));
+    let dl_hits = Arc::new(AtomicUsize::new(0));
+    let thumb_hits_c = Arc::clone(&thumb_hits);
+    let dl_hits_c = Arc::clone(&dl_hits);
+
+    let mock_hs = Router::new()
+        .route(
+            "/_matrix/client/v3/sync",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"next_batch":"s1"}"#))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/_matrix/client/v1/media/thumbnail/{server}/{id}",
+            get(move || {
+                let c = Arc::clone(&thumb_hits_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"errcode":"M_NOT_FOUND","error":"Thumbnail missing"}"#,
+                        ))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/v1/media/download/{server}/{id}",
+            get(
+                move |axum::extract::Path((_server, id)): axum::extract::Path<(String, String)>| {
+                    let c = Arc::clone(&dl_hits_c);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        match id.as_str() {
+                            "avatarOk" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "image/png")
+                                .body(Body::from(b"PNG-ORIGINAL-AVATAR".as_slice()))
+                                .unwrap(),
+                            "notAnImage" => Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "application/octet-stream")
+                                .body(Body::from(b"RAW-BINARY".as_slice()))
+                                .unwrap(),
+                            _ => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(r#"{"errcode":"M_NOT_FOUND"}"#))
+                                .unwrap(),
+                        }
+                    }
+                },
+            ),
+        );
+    let hs_url = spawn_mock_router(mock_hs).await;
+
+    let toml_cfg = format!(
+        r#"
+        [server]
+        expose_info = "always"
+
+        [server.media_cache]
+        enabled = true
+        ram_max_mb = 4
+        disk_max_mb = 0
+
+        [[proxies]]
+        name = "fb"
+        matrix_proxy_public_url = "https://fb.example.com"
+        upstream_matrix_server_url = "{hs_url}"
+        upstream_matrix_auth_url = "{hs_url}"
+        merge_upstream_well_known = false
+        media_cache = true
+        media_preload = false
+        media_thumbnail_404_fallback = true
+        "#
+    );
+
+    let cfg: Config = toml::from_str(&toml_cfg).unwrap();
+    let app = build_single_listener_app(cfg).await;
+
+    // Verify bearer token once.
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/v3/sync")
+                .header(header::HOST, "fb.example.com")
+                .header(header::AUTHORIZATION, "Bearer syt_fb_tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Broken thumbnail -> falls back to `/download`, returns 200 image/png with FALLBACK-DL.
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/v1/media/thumbnail/vei.qzz.io/avatarOk?width=96&height=96&method=scale")
+                .header(header::HOST, "fb.example.com")
+                .header(header::AUTHORIZATION, "Bearer syt_fb_tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(
+        r1.headers().get("x-matrix-proxy-cache").unwrap(),
+        "FALLBACK-DL"
+    );
+    assert_eq!(r1.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+    let body1 = r1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body1.as_ref(), b"PNG-ORIGINAL-AVATAR");
+
+    // Yield briefly for async L1 commit from tee stream.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Second request for the broken thumbnail serves straight from L1 RAM (`FALLBACK-HIT-RAM`, 0 upstream calls).
+    let thumb_before = thumb_hits.load(Ordering::SeqCst);
+    let dl_before = dl_hits.load(Ordering::SeqCst);
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/v1/media/thumbnail/vei.qzz.io/avatarOk?width=96&height=96&method=scale")
+                .header(header::HOST, "fb.example.com")
+                .header(header::AUTHORIZATION, "Bearer syt_fb_tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(
+        r2.headers().get("x-matrix-proxy-cache").unwrap(),
+        "FALLBACK-HIT-RAM"
+    );
+    assert_eq!(thumb_hits.load(Ordering::SeqCst), thumb_before);
+    assert_eq!(dl_hits.load(Ordering::SeqCst), dl_before);
+
+    // 3. Non-image `/download` must NOT be returned as a thumbnail fallback -> preserves 404 + no-store.
+    let r_bin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/v1/media/thumbnail/vei.qzz.io/notAnImage?width=96&height=96&method=scale")
+                .header(header::HOST, "fb.example.com")
+                .header(header::AUTHORIZATION, "Bearer syt_fb_tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bin.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        r_bin.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+
+    // 4. Dead media (both thumbnail & download 404) caches negative 404 on both keys -> zero extra upstream hits on retry.
+    let r_dead1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/v1/media/thumbnail/vei.qzz.io/goneForever?width=96&height=96&method=scale")
+                .header(header::HOST, "fb.example.com")
+                .header(header::AUTHORIZATION, "Bearer syt_fb_tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_dead1.status(), StatusCode::NOT_FOUND);
+    let t_after_dead = thumb_hits.load(Ordering::SeqCst);
+    let d_after_dead = dl_hits.load(Ordering::SeqCst);
+
+    let r_dead2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/v1/media/thumbnail/vei.qzz.io/goneForever?width=96&height=96&method=scale")
+                .header(header::HOST, "fb.example.com")
+                .header(header::AUTHORIZATION, "Bearer syt_fb_tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_dead2.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        r_dead2.headers().get("x-matrix-proxy-cache").unwrap(),
+        "NEG-404"
+    );
+    assert_eq!(thumb_hits.load(Ordering::SeqCst), t_after_dead);
+    assert_eq!(dl_hits.load(Ordering::SeqCst), d_after_dead);
+}
+
+#[tokio::test]
+async fn generic_web_proxy_coexists_with_matrix_and_forwards_cleanly() {
+    let mock_matrix = Router::new().route(
+        "/_matrix/client/versions",
+        get(|| async {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"versions":["v1.11"]}"#))
+                .unwrap()
+        }),
+    );
+    let matrix_url = spawn_mock_router(mock_matrix).await;
+
+    let origin_url_holder = Arc::new(std::sync::OnceLock::<String>::new());
+    let origin_url_for_redir = Arc::clone(&origin_url_holder);
+    let mock_web = Router::new()
+        .route(
+            "/v1/echo",
+            axum::routing::any(|req: Request<Body>| async move {
+                let method = req.method().to_string();
+                let host = req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let edge = req
+                    .headers()
+                    .get("x-edge-node")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let xff = req
+                    .headers()
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let body_str = String::from_utf8_lossy(&body).to_string();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-upstream-cors", "preserved")
+                    .body(Body::from(
+                        json!({
+                            "method": method,
+                            "host": host,
+                            "edge": edge,
+                            "xff": xff,
+                            "body": body_str,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/v1/.well-known/acme-challenge/tok123",
+            get(|| async { "acme-ok" }),
+        )
+        .route(
+            "/v1/login",
+            get(move || {
+                let origin = origin_url_for_redir.get().cloned().unwrap_or_default();
+                let origin_host = url::Url::parse(&origin)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToString::to_string))
+                    .unwrap_or_else(|| "127.0.0.1".to_string());
+                async move {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, format!("{origin}/v1/dashboard?ok=1"))
+                        .header(
+                            header::SET_COOKIE,
+                            format!("sid=abc123; Domain={origin_host}; Path=/; HttpOnly; Secure"),
+                        )
+                        .body(Body::empty())
+                        .unwrap()
+                }
+            }),
+        );
+    let web_origin = spawn_mock_router(mock_web).await;
+    let _ = origin_url_holder.set(web_origin.clone());
+
+    let toml_cfg = format!(
+        r#"
+        [server]
+        expose_info = "always"
+
+        [[proxies]]
+        name = "mx"
+        matrix_proxy_public_url = "https://mx.example.com"
+        upstream_matrix_server_url = "{matrix_url}"
+        upstream_matrix_auth_url = "{matrix_url}"
+        merge_upstream_well_known = false
+
+        [[web_proxies]]
+        name = "portal"
+        public_url = "https://portal.example.com"
+        hosts = ["www.portal.example.com", "*.app.example.com"]
+        upstream_url = "{web_origin}/v1"
+        upstream_host_header = "preserve"
+        rewrite_redirects = true
+        rewrite_cookies = true
+
+        [web_proxies.upstream_headers]
+        X-Edge-Node = "dm-01"
+
+        [web_proxies.response_headers]
+        Strict-Transport-Security = "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options = "nosniff"
+        "#
+    );
+
+    let cfg = Config::from_toml_str(&toml_cfg).unwrap();
+    let app = build_single_listener_app(cfg).await;
+
+    // 1. Matrix route still works on the exact same shared port.
+    let r_mx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/versions")
+                .header(header::HOST, "mx.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mx.status(), StatusCode::OK);
+
+    // 2. Web route forwards OPTIONS verbatim (NOT intercepted with Matrix CORS!) and preserves Host + custom headers.
+    let r_opt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/echo")
+                .header(header::HOST, "www.portal.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_opt.status(), StatusCode::OK);
+    assert!(
+        r_opt
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+    assert_eq!(r_opt.headers().get("x-upstream-cors").unwrap(), "preserved");
+    assert_eq!(
+        r_opt.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let opt_json: Value =
+        serde_json::from_slice(&r_opt.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(opt_json["method"], "OPTIONS");
+    assert_eq!(opt_json["host"], "www.portal.example.com");
+    assert_eq!(opt_json["edge"], "dm-01");
+
+    // 3. `/.well-known/*` passes straight through to upstream (not hijacked by Matrix well-known logic).
+    let r_wk = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/.well-known/acme-challenge/tok123")
+                .header(header::HOST, "sub.app.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_wk.status(), StatusCode::OK);
+    assert_eq!(
+        r_wk.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"acme-ok"
+    );
+
+    // 4. Redirect `Location` and `Set-Cookie` domain are rewritten to the active public host!
+    let r_login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/login")
+                .header(header::HOST, "sub.app.example.com")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_login.status(), StatusCode::FOUND);
+    assert_eq!(
+        r_login.headers().get(header::LOCATION).unwrap(),
+        "https://sub.app.example.com/v1/dashboard?ok=1"
+    );
+    let cookie = r_login
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        cookie.contains("sid=abc123")
+            && !cookie.contains("127.0.0.1")
+            && !cookie.to_ascii_lowercase().contains("domain="),
+        "expected host-only rewritten cookie without origin domain, got: {cookie}"
+    );
+    assert_eq!(
+        r_login
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .unwrap(),
+        "max-age=31536000; includeSubDomains"
+    );
+
+    // 5. `/_proxy/info` reports `mode = "web"` cleanly, and `config.https-web.example.toml` validates cleanly.
+    let r_info = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_proxy/info")
+                .header(header::HOST, "portal.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_info.status(), StatusCode::OK);
+    let info_json: Value =
+        serde_json::from_slice(&r_info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(info_json["mode"], "web");
+
+    let web_example = std::fs::read_to_string("config.https-web.example.toml").unwrap();
+    let parsed_example = Config::from_toml_str(&web_example).unwrap();
+    let runtime_example = parsed_example.into_runtime().unwrap();
+    assert_eq!(runtime_example.listeners[0].profiles.len(), 1);
+    assert!(runtime_example.listeners[0].profiles[0].mode.is_web());
 }

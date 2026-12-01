@@ -40,12 +40,27 @@ use tower::ServiceExt;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-/// Ultra-low-fragmentation global slab allocator (`mimalloc` with `no_thp`) + fast OS page purging
-/// (`MIMALLOC_ALLOW_THP=0`, `MIMALLOC_PURGE_DELAY=10`), eliminating glibc multi-arena retention
-/// and Linux 2 MiB transparent huge page RSS bloat.
+/// Ultra-low-fragmentation global slab allocator (`mimalloc` with `no_thp`) + immediate OS page
+/// purging (`MIMALLOC_ALLOW_THP=0`, `MIMALLOC_PURGE_DELAY=0`), eliminating glibc multi-arena
+/// retention and Linux 2 MiB transparent huge page RSS bloat.
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(not(target_env = "msvc"))]
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+#[inline]
+fn reclaim_allocator_memory(force: bool) {
+    #[cfg(not(target_env = "msvc"))]
+    unsafe {
+        mi_collect(force);
+    }
+    #[cfg(target_env = "msvc")]
+    let _ = force;
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -348,6 +363,9 @@ impl ReloadCoordinator {
         *self.grace_secs.write() = runtime.server.shutdown_grace_secs;
         *self.watched_tls.write() = runtime.tls_watched_paths();
 
+        // Force mimalloc to sweep abandoned segments from previous config generation back to OS.
+        reclaim_allocator_memory(true);
+
         let generation = self.metrics.record_reload_success();
         info!(
             reason,
@@ -500,14 +518,36 @@ impl ReloadCoordinator {
 }
 
 fn main() -> Result<()> {
-    // Bounded Tokio runtime: caps blocking thread pool at 16 with 15s idle expiry
-    // so short-lived disk/scan bursts never accumulate idle thread stacks or thread-local caches.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .max_blocking_threads(16)
-        .thread_keep_alive(Duration::from_secs(15))
-        .build()
-        .context("failed to build Tokio async runtime")?;
+    let available_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let requested_workers = std::env::var("MATRIX_PROXY_WORKERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(available_cpus);
+
+    // Ultra-low-memory adaptive Tokio runtime:
+    // - 1-core VPSes (or MATRIX_PROXY_WORKERS=1): single-threaded current_thread runtime
+    //   (1 OS thread, 1 mimalloc heap, zero cross-thread segment fragmentation).
+    // - Multi-core hosts: bounded multi_thread runtime with tight blocking-pool cap.
+    let runtime = if requested_workers <= 1 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .thread_stack_size(512 * 1024)
+            .thread_keep_alive(Duration::from_secs(10))
+            .build()
+            .context("failed to build Tokio current-thread runtime")?
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(requested_workers.min(8))
+            .enable_all()
+            .max_blocking_threads(4)
+            .thread_stack_size(1024 * 1024)
+            .thread_keep_alive(Duration::from_secs(10))
+            .build()
+            .context("failed to build Tokio multi-thread runtime")?
+    };
 
     runtime.block_on(async_main())
 }
@@ -582,6 +622,15 @@ async fn async_main() -> Result<()> {
         None
     };
 
+    // Trigger 3: Periodic allocator memory reclaimer (purges idle mimalloc pages back to Linux).
+    let reclaim_handle = {
+        let coord = Arc::clone(&coordinator);
+        let rx = bg_stop_rx.clone();
+        tokio::spawn(async move {
+            run_memory_reclaimer(coord, rx).await;
+        })
+    };
+
     shutdown_signal().await;
     info!("shutdown signal received, stopping all listeners");
     let _ = bg_stop_tx.send(true);
@@ -592,43 +641,60 @@ async fn async_main() -> Result<()> {
     if let Some(h) = sighup_handle {
         let _ = h.await;
     }
+    let _ = reclaim_handle.await;
 
     coordinator.shutdown_all().await;
     info!("matrix-proxy shut down cleanly");
     Ok(())
 }
 
+async fn run_memory_reclaimer(
+    coordinator: Arc<ReloadCoordinator>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(60));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                let active_reqs = coordinator.metrics.requests_active.load(Ordering::Relaxed);
+                reclaim_allocator_memory(active_reqs == 0);
+            }
+        }
+    }
+}
+
 type FileMetaSnapshot = Vec<(PathBuf, Option<(Option<SystemTime>, u64)>)>;
 type FileContentSnapshot = Vec<(PathBuf, Option<Vec<u8>>)>;
 
+/// Fast local metadata snapshot without waking Tokio's blocking thread pool every 2 seconds
+/// (avoids spawning idle OS threads and per-thread mimalloc heaps on small VPSes).
 async fn snapshot_metadata_async(paths: Vec<PathBuf>) -> FileMetaSnapshot {
-    tokio::task::spawn_blocking(move || {
-        paths
-            .into_iter()
-            .map(|p| {
-                let meta = std::fs::metadata(&p)
-                    .ok()
-                    .map(|m| (m.modified().ok(), m.len()));
-                (p, meta)
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
+    paths
+        .into_iter()
+        .map(|p| {
+            let meta = std::fs::metadata(&p)
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()));
+            (p, meta)
+        })
+        .collect()
 }
 
 async fn snapshot_contents_async(paths: Vec<PathBuf>) -> FileContentSnapshot {
-    tokio::task::spawn_blocking(move || {
-        paths
-            .into_iter()
-            .map(|p| {
-                let bytes = std::fs::read(&p).ok();
-                (p, bytes)
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
+    paths
+        .into_iter()
+        .map(|p| {
+            let bytes = std::fs::read(&p).ok();
+            (p, bytes)
+        })
+        .collect()
 }
 
 async fn run_file_watcher(
@@ -821,9 +887,9 @@ async fn serve_listener(
                         .http2()
                         .timer(TokioTimer::new())
                         .adaptive_window(true)
-                        .initial_stream_window_size(1024 * 1024)
-                        .initial_connection_window_size(4 * 1024 * 1024)
-                        .max_frame_size(32 * 1024)
+                        .initial_stream_window_size(256 * 1024)
+                        .initial_connection_window_size(1024 * 1024)
+                        .max_frame_size(16 * 1024)
                         .max_concurrent_streams(256)
                         .keep_alive_interval(Duration::from_secs(15))
                         .keep_alive_timeout(Duration::from_secs(8));
@@ -988,25 +1054,44 @@ fn run_check_config(config_path: Option<&Path>) -> Result<()> {
                 .as_deref()
                 .or(p.upstream.upstream_matrix_server_name.as_deref())
                 .unwrap_or("<unknown>");
-            println!(
-                "    - {} | public={} -> upstream={} | auth_proxy={} | mrtc={} | media_preload={} | outbound_proxy={} | pp={}/{}",
-                p.name,
-                pub_url,
-                hs,
-                p.discovery.auth_proxy_mode,
-                p.matrix_rtc.summary(),
-                if runtime.server.media_cache.enabled
-                    && p.media.cache_enabled
-                    && p.media.preload_enabled
-                {
-                    format!("on(c={})", p.media.preload_concurrency)
+            if p.mode.is_web() {
+                let hosts = if p.route_hosts.is_empty() {
+                    pub_url.clone()
                 } else {
-                    "off".to_string()
-                },
-                proxy,
-                p.matrix_proxy_protocol(),
-                p.auth_proxy_protocol(),
-            );
+                    p.route_hosts.join(",")
+                };
+                println!(
+                    "    - {} [web] | hosts=[{}] -> upstream={} | preserve_host={} | redirects={} | cookies={} | outbound_proxy={} | pp={}",
+                    p.name,
+                    hosts,
+                    hs,
+                    p.web.preserve_host,
+                    p.web.rewrite_redirects,
+                    p.web.rewrite_cookies,
+                    proxy,
+                    p.matrix_proxy_protocol(),
+                );
+            } else {
+                println!(
+                    "    - {} [matrix] | public={} -> upstream={} | auth_proxy={} | mrtc={} | media_preload={} | outbound_proxy={} | pp={}/{}",
+                    p.name,
+                    pub_url,
+                    hs,
+                    p.discovery.auth_proxy_mode,
+                    p.matrix_rtc.summary(),
+                    if runtime.server.media_cache.enabled
+                        && p.media.cache_enabled
+                        && p.media.preload_enabled
+                    {
+                        format!("on(c={})", p.media.preload_concurrency)
+                    } else {
+                        "off".to_string()
+                    },
+                    proxy,
+                    p.matrix_proxy_protocol(),
+                    p.auth_proxy_protocol(),
+                );
+            }
         }
     }
     Ok(())

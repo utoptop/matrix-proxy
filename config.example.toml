@@ -1,16 +1,16 @@
 # =============================================================================
-# matrix-proxy v2.0.0 — Clean Configuration Reference
+# matrix-proxy v2.1.0 — Clean Configuration Reference (Matrix + Generic HTTPS Web)
 # =============================================================================
 # THREE SIMPLE LAYERS (Highest -> Lowest Precedence):
-#   1. `[[proxies]]`  — Per-node config (ALWAYS wins over `[defaults]` & `[server]`)
-#   2. `[defaults]`   — Global defaults shared by all `[[proxies]]` blocks
-#                       (every key here uses the exact same name inside `[[proxies]]`)
-#   3. `[server]`     — Server listener, TLS, trust allowlist, reload & tuning
+#   1. `[[proxies]]` / `[[web_proxies]]` — Per-node config (ALWAYS wins over `[defaults]` & `[server]`)
+#   2. `[defaults]`                      — Global defaults shared by all proxy blocks
+#   3. `[server]`                        — Server listener, TLS, trust allowlist, reload & tuning
 #
 # QUICK COMMANDS:
-#   Validate : docker run --rm -v ./:/app/conf:ro utoptop/matrix-proxy:1.0 --check-config --config /app/conf/config.toml
+#   Validate : docker run --rm -v ./:/app/conf:ro utoptop/matrix-proxy:latest --check-config --config /app/conf/config.toml
 #   Start    : docker compose up -d
 #   Reload   : Save this file (auto-reloads in 2s), `docker kill -s HUP matrix-proxy`, or `POST /_proxy/reload`
+#   HTTPS Web Template: see `config.https-web.example.toml` for a dedicated optimized HTTPS web proxy config
 # =============================================================================
 
 
@@ -52,16 +52,16 @@ enabled = true
 interval_secs = 2
 shutdown_grace_secs = 15
 
-# Optional: connection pooling, socket & DoS tuning (omit to use defaults below).
+# Optional: connection pooling, socket & DoS tuning (ultra-low-memory defaults for 1-core / small VPS).
 [server.tuning]
 max_concurrent_requests = 10000
 rate_limit_rps = 0                  # 0 = disabled (let Nginx/HAProxy rate-limit at edge)
 rate_limit_burst = 200
 header_read_timeout_secs = 15
 max_rewrite_body_bytes = 4194304    # 4 MiB max buffer for Auth HTML/JSON rewriting
-pool_max_idle_per_host = 128
+pool_max_idle_per_host = 16         # HTTP/2 multiplexes 100+ streams/conn; 16 keeps idle TLS RAM tiny
 pool_idle_timeout_secs = 90
-proxy_protocol_pool_max_entries = 4096
+proxy_protocol_pool_max_entries = 512
 tcp_keepalive_secs = 30
 tcp_nodelay = true
 listen_backlog = 4096
@@ -150,6 +150,7 @@ media_preload = false
 media_preload_concurrency = 4
 media_preload_max_item_mb = 4
 media_preload_on_thumbnail = true
+media_thumbnail_404_fallback = true
 media_preload_avatar_sizes = ["96x96:crop"]
 
 
@@ -250,3 +251,31 @@ upstream_rewrite_origins = ["https://public-origin.example.net"]
 # upstream_matrix_auth_url = "https://chat.mozilla.org"
 # upstream_matrix_server_name = "mozilla.org"
 # auth_proxy_mode = "token_only"
+
+
+# =============================================================================
+# 4. GENERIC HTTPS / HTTP WEB PROXY NODES (`[[web_proxies]]`)
+# Zero-buffer synchronous streaming for ANY HTTPS/HTTP/WebSocket/SSE/gRPC origin
+# sharing the exact same port (Host-based virtual routing) or dedicated ports.
+# Zero Matrix discovery/CORS/media-cache overhead!
+# =============================================================================
+
+# [[web_proxies]]
+# name = "web-app"
+# public_url = "https://app.example.com"
+# # Optional extra domains or wildcards:
+# # hosts = ["www.app.example.com", "*.app.example.com"]
+# upstream_url = "https://origin-app.example.net"
+# # Optional Host header control: omit = upstream host, "preserve" = keep client Host, or explicit host string
+# # upstream_host_header = "preserve"
+# # Optional redirect & cookie domain rewriting (both default true)
+# rewrite_redirects = true
+# rewrite_cookies = true
+# # Optional outbound PROXY Protocol v2 (pass real client IP to upstream HAProxy/Nginx)
+# # upstream_proxy_protocol = "v2"
+# # Optional custom headers:
+# # [web_proxies.upstream_headers]
+# # X-Edge-Node = "dm"
+# # [web_proxies.response_headers]
+# # Strict-Transport-Security = "max-age=31536000; includeSubDomains"
+# # X-Content-Type-Options = "nosniff"

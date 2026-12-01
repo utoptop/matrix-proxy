@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
+use http::header::{HeaderName, HeaderValue};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -7,6 +8,65 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use url::Url;
+
+/// Operating mode of a proxy profile:
+/// - `matrix` (default for `[[proxies]]`): full Matrix Client-Server + MAS/OIDC + `.well-known` + optional media cache.
+/// - `web` (default for `[[web_proxies]]`, aliases `https`/`http`/`generic`): pure zero-buffer high-performance
+///   HTTPS/HTTP/WebSocket/SSE reverse proxy with zero Matrix discovery or media-cache overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    #[default]
+    Matrix,
+    #[serde(alias = "https", alias = "http", alias = "generic")]
+    Web,
+}
+
+impl ProxyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Matrix => "matrix",
+            Self::Web => "web",
+        }
+    }
+
+    pub fn is_web(self) -> bool {
+        matches!(self, Self::Web)
+    }
+}
+
+impl std::fmt::Display for ProxyMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Generic HTTPS/HTTP reverse-proxy options (active when `mode = "web"` or inside `[[web_proxies]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebProxyConfig {
+    /// Rewrite upstream `Location` redirect URLs referencing the origin back to the public proxy URL (default: `true`).
+    pub rewrite_redirects: bool,
+    /// Rewrite upstream `Set-Cookie` `Domain=` attributes (and strip `Secure` over plain HTTP) (default: `true`).
+    pub rewrite_cookies: bool,
+    /// Forward the incoming client `Host` header verbatim to the upstream origin (default: `false`).
+    pub preserve_host: bool,
+    /// Extra validated request headers injected toward the upstream web server.
+    pub upstream_headers: Vec<(String, String)>,
+    /// Extra validated response headers injected toward the client (e.g. `Strict-Transport-Security`).
+    pub response_headers: Vec<(String, String)>,
+}
+
+impl Default for WebProxyConfig {
+    fn default() -> Self {
+        Self {
+            rewrite_redirects: true,
+            rewrite_cookies: true,
+            preserve_host: false,
+            upstream_headers: Vec::new(),
+            response_headers: Vec::new(),
+        }
+    }
+}
 
 pub fn default_trusted_proxies() -> Vec<String> {
     vec![
@@ -168,9 +228,12 @@ pub struct Config {
     pub upstream: UpstreamConfig,
     pub routing: RoutingConfig,
     pub discovery: DiscoveryConfig,
-    /// Multi-upstream proxy profiles: each block can share `[server].listen` or bind its own port.
+    /// Multi-upstream Matrix (or `mode = "web"`) proxy profiles: each block can share `[server].listen` or bind its own port.
     #[serde(alias = "profiles")]
     pub proxies: Vec<ProxyProfileInput>,
+    /// Dedicated generic HTTPS/HTTP/WebSocket web reverse-proxy profiles (shorthand for `[[proxies]]` with `mode = "web"`).
+    #[serde(alias = "web", alias = "sites", alias = "https_proxies")]
+    pub web_proxies: Vec<ProxyProfileInput>,
 }
 
 /// Optional `[server.reload]` sub-table for hot reload and graceful draining.
@@ -317,6 +380,9 @@ pub struct MediaProfileConfig {
     pub preload_max_item_mb: u64,
     /// When a `/thumbnail/{server}/{id}` is requested, proactively warm `/download/{server}/{id}` in background.
     pub preload_on_thumbnail: bool,
+    /// When an upstream `/thumbnail/{server}/{id}` returns `404 Not Found`, automatically fall back to
+    /// `/download/{server}/{id}` (bounded to `image/*` <= 4 MiB) to recover avatars with missing thumbnail sizes.
+    pub thumbnail_404_fallback: bool,
     /// Configured avatar thumbnail dimensions to pre-warm for discovered avatars (also adapts to client-observed square avatar sizes).
     pub preload_avatar_sizes: Vec<AvatarThumbSpec>,
 }
@@ -329,6 +395,7 @@ impl Default for MediaProfileConfig {
             preload_concurrency: 4,
             preload_max_item_mb: 4,
             preload_on_thumbnail: true,
+            thumbnail_404_fallback: true,
             preload_avatar_sizes: vec![AvatarThumbSpec {
                 width: 96,
                 height: 96,
@@ -404,6 +471,8 @@ pub struct ProxyDefaultsConfig {
     pub media_preload_max_item_mb: Option<u64>,
     /// Proactively fetch `/download/{server}/{id}` in background when a `/thumbnail/{server}/{id}` is requested (default: `true`).
     pub media_preload_on_thumbnail: Option<bool>,
+    /// Fall back to `/download/{server}/{id}` (`image/*` <= 4 MiB) when upstream `/thumbnail` returns `404` (default: `true`).
+    pub media_thumbnail_404_fallback: Option<bool>,
     /// Avatar thumbnail presets (`"WxH:crop"` / `"WxH:scale"`) to pre-warm for discovered avatars (default: `["96x96:crop"]`).
     pub media_preload_avatar_sizes: Option<Vec<String>>,
 }
@@ -495,11 +564,11 @@ impl Default for ServerConfig {
             rate_limit_rps: 0,
             rate_limit_burst: 200,
             header_read_timeout_secs: 15,
-            pool_max_idle_per_host: 128,
+            pool_max_idle_per_host: 16,
             pool_idle_timeout_secs: 90,
             tcp_keepalive_secs: 30,
             tcp_nodelay: true,
-            proxy_protocol_pool_max_entries: 4096,
+            proxy_protocol_pool_max_entries: 512,
             listen_backlog: 4096,
             hot_reload: true,
             hot_reload_interval_secs: 2,
@@ -633,6 +702,7 @@ pub struct DiscoveryConfig {
     pub media_preload_concurrency: usize,
     pub media_preload_max_item_mb: u64,
     pub media_preload_on_thumbnail: bool,
+    pub media_thumbnail_404_fallback: bool,
     pub media_preload_avatar_sizes: Vec<String>,
 }
 
@@ -653,28 +723,35 @@ impl Default for DiscoveryConfig {
             media_preload_concurrency: 4,
             media_preload_max_item_mb: 4,
             media_preload_on_thumbnail: true,
+            media_thumbnail_404_fallback: true,
             media_preload_avatar_sizes: vec!["96x96:crop".to_string()],
         }
     }
 }
 
-/// One upstream Matrix service block in `[[proxies]]`.
+/// One upstream Matrix or generic HTTPS/HTTP web service block in `[[proxies]]` or `[[web_proxies]]`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProxyProfileInput {
     pub name: Option<String>,
+    /// Optional profile mode (`"matrix"` | `"web"` / `"https"` / `"http"`).
+    /// Automatically inferred as `"web"` inside `[[web_proxies]]` or when `upstream_url` is set.
+    pub mode: Option<ProxyMode>,
     /// Optional dedicated listen address (e.g. `"0.0.0.0:8081"`). Omit to share `server.listen`.
     pub listen: Option<String>,
     /// If true on a shared listener, handles unmatched `Host` headers as fallback.
     pub default: bool,
-    /// If true on a single-profile dedicated listener, rejects requests whose Host does not match `matrix_proxy_public_url`.
+    /// If true on a single-profile dedicated listener, rejects requests whose Host does not match `matrix_proxy_public_url` / `hosts`.
     pub strict_host_match: bool,
 
-    /// Proxy entry URL exposed to Matrix clients (supports `https://domain` or `http://ip:port`, e.g. Tailscale IP).
+    /// Proxy entry URL exposed to clients (supports `https://domain` or `http://ip:port`, e.g. Tailscale IP).
     /// On a shared port, the host in this URL automatically drives virtual-host routing.
     #[serde(alias = "public_url")]
     pub matrix_proxy_public_url: Option<String>,
-    /// Optional separate proxy URL for Auth/OIDC in dual-URL deployments.
+    /// Optional extra public hostnames / wildcard patterns for virtual-host routing (e.g. `["www.example.com", "*.app.example.com"]`).
+    #[serde(alias = "domains", alias = "route_hosts")]
+    pub hosts: Option<Vec<String>>,
+    /// Optional separate proxy URL for Auth/OIDC in dual-URL Matrix deployments.
     #[serde(alias = "public_auth_url")]
     pub matrix_proxy_public_auth_url: Option<String>,
     #[serde(alias = "tls_cert")]
@@ -685,16 +762,33 @@ pub struct ProxyProfileInput {
     #[serde(skip_serializing)]
     pub accept_proxy_v2: Option<bool>,
 
+    /// Upstream origin URL for generic HTTPS/HTTP web proxy profiles (`mode = "web"` / `[[web_proxies]]`).
+    #[serde(alias = "upstream")]
+    pub upstream_url: Option<String>,
     #[serde(alias = "matrix_url")]
     pub upstream_matrix_server_url: Option<String>,
     #[serde(alias = "auth_url")]
     pub upstream_matrix_auth_url: Option<String>,
     #[serde(alias = "server_name")]
     pub upstream_matrix_server_name: Option<String>,
-    #[serde(alias = "matrix_host_header")]
+    #[serde(
+        alias = "matrix_host_header",
+        alias = "upstream_host_header",
+        alias = "host_header"
+    )]
     pub upstream_matrix_host_header: Option<String>,
     #[serde(alias = "auth_host_header")]
     pub upstream_auth_host_header: Option<String>,
+    /// For `mode = "web"`: forward the client's original `Host` header verbatim to upstream (default: `false`).
+    pub preserve_host: Option<bool>,
+    /// For `mode = "web"`: rewrite upstream `Location` redirects back to the public proxy URL (default: `true`).
+    pub rewrite_redirects: Option<bool>,
+    /// For `mode = "web"`: rewrite upstream `Set-Cookie` domains back to the public proxy host (default: `true`).
+    pub rewrite_cookies: Option<bool>,
+    /// For `mode = "web"`: optional extra headers injected into upstream requests.
+    pub upstream_headers: Option<BTreeMap<String, String>>,
+    /// For `mode = "web"`: optional extra headers injected into client responses (e.g. HSTS / security headers).
+    pub response_headers: Option<BTreeMap<String, String>>,
     #[serde(alias = "rewrite_origins")]
     pub upstream_rewrite_origins: Option<Vec<String>>,
     /// Optional per-profile outbound proxy override (`http://`, `https://`, `socks5://`, `socks5h://`, or `"direct"` to bypass global `[defaults].outbound_proxy`).
@@ -754,6 +848,8 @@ pub struct ProxyProfileInput {
     pub media_preload_max_item_mb: Option<u64>,
     /// Proactively fetch `/download/{server}/{id}` in background when a `/thumbnail/{server}/{id}` is requested (default: `true`).
     pub media_preload_on_thumbnail: Option<bool>,
+    /// Fall back to `/download/{server}/{id}` (`image/*` <= 4 MiB) when upstream `/thumbnail` returns `404` (default: `true`).
+    pub media_thumbnail_404_fallback: Option<bool>,
     /// Avatar thumbnail presets (`"WxH:crop"` / `"WxH:scale"`) to pre-warm for discovered avatars (default: `["96x96:crop"]`).
     pub media_preload_avatar_sizes: Option<Vec<String>>,
 }
@@ -762,8 +858,9 @@ pub struct ProxyProfileInput {
 #[derive(Debug, Clone)]
 pub struct ProxyProfile {
     pub name: String,
+    pub mode: ProxyMode,
     pub listen: SocketAddr,
-    /// Routing hosts automatically derived from `matrix_proxy_public_url` and `matrix_proxy_public_auth_url`.
+    /// Routing hosts automatically derived from `matrix_proxy_public_url`, `matrix_proxy_public_auth_url`, and `hosts`.
     pub route_hosts: Vec<String>,
     pub is_default: bool,
     pub strict_host_match: bool,
@@ -779,8 +876,10 @@ pub struct ProxyProfile {
     pub discovery: DiscoveryConfig,
     /// Resolved direct MatrixRTC delegation policy advertised in `/.well-known/matrix/client`.
     pub matrix_rtc: MatrixRtcDelegation,
-    /// Resolved edge media caching & proactive preloading policy for this profile.
+    /// Resolved edge media caching & proactive preloading policy for this profile (Matrix mode).
     pub media: MediaProfileConfig,
+    /// Resolved generic HTTPS/HTTP web reverse-proxy policy (Web mode).
+    pub web: WebProxyConfig,
     pub parsed_rewrite_origins: Vec<String>,
 }
 
@@ -1034,6 +1133,9 @@ impl Config {
         }
         if let Some(v) = d.media_preload_on_thumbnail {
             self.discovery.media_preload_on_thumbnail = v;
+        }
+        if let Some(v) = d.media_thumbnail_404_fallback {
+            self.discovery.media_thumbnail_404_fallback = v;
         }
         if let Some(v) = d.media_preload_avatar_sizes {
             self.discovery.media_preload_avatar_sizes = v;
@@ -1299,6 +1401,9 @@ impl Config {
         if let Some(v) = env_bool("MEDIA_PRELOAD_ON_THUMBNAIL")? {
             self.discovery.media_preload_on_thumbnail = v;
         }
+        if let Some(v) = env_bool("MEDIA_THUMBNAIL_404_FALLBACK")? {
+            self.discovery.media_thumbnail_404_fallback = v;
+        }
         if let Some(v) = env_non_empty("MEDIA_PRELOAD_AVATAR_SIZES") {
             self.discovery.media_preload_avatar_sizes = split_csv(&v);
         }
@@ -1372,26 +1477,62 @@ impl Config {
     }
 
     fn build_profiles(&self) -> Result<Vec<ProxyProfile>> {
-        if self.proxies.is_empty() {
+        if self.proxies.is_empty() && self.web_proxies.is_empty() {
             let p = self.build_legacy_profile()?;
             return Ok(vec![p]);
         }
 
-        let mut out = Vec::with_capacity(self.proxies.len());
+        let total = self.proxies.len() + self.web_proxies.len();
+        let mut out = Vec::with_capacity(total);
         let mut seen_names = HashSet::new();
 
-        for (idx, raw) in self.proxies.iter().enumerate() {
+        let combined = self
+            .proxies
+            .iter()
+            .enumerate()
+            .map(|(idx, raw)| (false, idx, raw))
+            .chain(
+                self.web_proxies
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, raw)| (true, idx, raw)),
+            );
+
+        for (from_web_table, idx, raw) in combined {
+            let section_label = if from_web_table {
+                "web_proxies"
+            } else {
+                "proxies"
+            };
             let name = raw
                 .name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
-                .unwrap_or_else(|| format!("proxy-{}", idx + 1));
+                .unwrap_or_else(|| {
+                    if from_web_table {
+                        format!("web-{}", idx + 1)
+                    } else {
+                        format!("proxy-{}", idx + 1)
+                    }
+                });
 
             if !seen_names.insert(name.clone()) {
-                bail!("duplicate proxy profile name '{name}' in [[proxies]]");
+                bail!("duplicate proxy profile name '{name}' across [[proxies]] / [[web_proxies]]");
             }
+
+            let mode = match raw.mode {
+                Some(m) => m,
+                None if from_web_table => ProxyMode::Web,
+                None if raw.upstream_url.is_some()
+                    && raw.upstream_matrix_server_url.is_none()
+                    && raw.upstream_matrix_server_name.is_none() =>
+                {
+                    ProxyMode::Web
+                }
+                None => ProxyMode::Matrix,
+            };
 
             let listen_raw = raw
                 .listen
@@ -1425,16 +1566,20 @@ impl Config {
             let mut public_url_str = raw.matrix_proxy_public_url.clone();
             normalize_http_url_opt(&mut public_url_str);
             let matrix_proxy_public_url = parse_http_url_opt(
-                &format!("proxies[{name}].matrix_proxy_public_url"),
+                &format!("{section_label}[{name}].public_url"),
                 &public_url_str,
             )?;
 
             let mut public_auth_url_str = raw.matrix_proxy_public_auth_url.clone();
             normalize_http_url_opt(&mut public_auth_url_str);
-            let matrix_proxy_public_auth_url = parse_http_url_opt(
-                &format!("proxies[{name}].matrix_proxy_public_auth_url"),
-                &public_auth_url_str,
-            )?;
+            let matrix_proxy_public_auth_url = if mode.is_web() {
+                None
+            } else {
+                parse_http_url_opt(
+                    &format!("{section_label}[{name}].matrix_proxy_public_auth_url"),
+                    &public_auth_url_str,
+                )?
+            };
 
             let default_outbound_pp = resolve_outbound_pp(
                 raw.upstream_proxy_protocol,
@@ -1472,13 +1617,46 @@ impl Config {
                 .clone()
                 .unwrap_or_else(|| self.upstream.upstream_rewrite_origins.clone());
 
+            let raw_primary_upstream = if mode.is_web() {
+                raw.upstream_url
+                    .clone()
+                    .or_else(|| raw.upstream_matrix_server_url.clone())
+            } else {
+                raw.upstream_matrix_server_url
+                    .clone()
+                    .or_else(|| raw.upstream_url.clone())
+            };
+
+            let mut host_header = raw.upstream_matrix_host_header.clone();
+            let mut preserve_host = raw.preserve_host.unwrap_or(false);
+            if mode.is_web()
+                && host_header
+                    .as_deref()
+                    .is_some_and(|h| h.trim().eq_ignore_ascii_case("preserve"))
+            {
+                preserve_host = true;
+                host_header = None;
+            }
+
             let mut upstream = UpstreamConfig {
-                upstream_matrix_server_url: raw.upstream_matrix_server_url.clone(),
-                upstream_matrix_auth_url: raw.upstream_matrix_auth_url.clone(),
-                upstream_matrix_server_name: raw.upstream_matrix_server_name.clone(),
+                upstream_matrix_server_url: raw_primary_upstream,
+                upstream_matrix_auth_url: if mode.is_web() {
+                    None
+                } else {
+                    raw.upstream_matrix_auth_url.clone()
+                },
+                upstream_matrix_server_name: if mode.is_web() {
+                    None
+                } else {
+                    raw.upstream_matrix_server_name.clone()
+                },
                 upstream_matrix_rtc_url: None,
-                upstream_matrix_host_header: raw.upstream_matrix_host_header.clone(),
-                upstream_auth_host_header: raw.upstream_auth_host_header.clone(),
+                upstream_matrix_host_header: host_header,
+                upstream_auth_host_header: if mode.is_web() {
+                    None
+                } else {
+                    raw.upstream_auth_host_header.clone()
+                },
                 upstream_rewrite_origins: effective_rewrite_origins,
                 outbound_proxy: effective_outbound_proxy,
                 outbound_no_proxy: effective_outbound_no_proxy,
@@ -1501,18 +1679,18 @@ impl Config {
                     .unwrap_or(self.upstream.danger_accept_invalid_certs),
             };
             let parsed_rewrite_origins =
-                validate_upstream(&format!("proxies[{name}]"), &mut upstream)?;
+                validate_upstream(&format!("{section_label}[{name}]"), mode, &mut upstream)?;
 
             let routing = RoutingConfig {
                 auth_mode: raw.auth_mode.unwrap_or(self.routing.auth_mode),
                 auth_prefix: normalize_prefix(
-                    &format!("proxies[{name}].auth_prefix"),
+                    &format!("{section_label}[{name}].auth_prefix"),
                     raw.auth_prefix
                         .as_deref()
                         .unwrap_or(&self.routing.auth_prefix),
                 )?,
                 proxy_prefix: normalize_prefix(
-                    &format!("proxies[{name}].proxy_prefix"),
+                    &format!("{section_label}[{name}].proxy_prefix"),
                     raw.proxy_prefix
                         .as_deref()
                         .unwrap_or(&self.routing.proxy_prefix),
@@ -1538,15 +1716,24 @@ impl Config {
                 .clone()
                 .or_else(|| self.discovery.identity_server_url.clone());
             normalize_http_url_opt(&mut id_url);
-            let _ = parse_http_url_opt(&format!("proxies[{name}].identity_server_url"), &id_url)?;
+            if !mode.is_web() {
+                let _ = parse_http_url_opt(
+                    &format!("{section_label}[{name}].identity_server_url"),
+                    &id_url,
+                )?;
+            }
 
-            let matrix_rtc = resolve_matrix_rtc_delegation(
-                &format!("proxies[{name}]"),
-                raw.matrix_rtc_url.as_deref(),
-                raw.matrix_rtc_urls.as_deref(),
-                self.discovery.matrix_rtc_url.as_deref(),
-                &self.discovery.matrix_rtc_urls,
-            )?;
+            let matrix_rtc = if mode.is_web() {
+                MatrixRtcDelegation::Disabled
+            } else {
+                resolve_matrix_rtc_delegation(
+                    &format!("{section_label}[{name}]"),
+                    raw.matrix_rtc_url.as_deref(),
+                    raw.matrix_rtc_urls.as_deref(),
+                    self.discovery.matrix_rtc_url.as_deref(),
+                    &self.discovery.matrix_rtc_urls,
+                )?
+            };
 
             let discovery = DiscoveryConfig {
                 auth_proxy_mode: raw
@@ -1572,8 +1759,16 @@ impl Config {
                     .unwrap_or(self.discovery.merge_upstream_well_known),
                 identity_server_url: id_url,
                 cache_ttl_secs: raw.cache_ttl_secs.unwrap_or(self.discovery.cache_ttl_secs),
-                media_cache: raw.media_cache.unwrap_or(self.discovery.media_cache),
-                media_preload: raw.media_preload.unwrap_or(self.discovery.media_preload),
+                media_cache: if mode.is_web() {
+                    false
+                } else {
+                    raw.media_cache.unwrap_or(self.discovery.media_cache)
+                },
+                media_preload: if mode.is_web() {
+                    false
+                } else {
+                    raw.media_preload.unwrap_or(self.discovery.media_preload)
+                },
                 media_preload_concurrency: raw
                     .media_preload_concurrency
                     .unwrap_or(self.discovery.media_preload_concurrency),
@@ -1583,21 +1778,49 @@ impl Config {
                 media_preload_on_thumbnail: raw
                     .media_preload_on_thumbnail
                     .unwrap_or(self.discovery.media_preload_on_thumbnail),
+                media_thumbnail_404_fallback: raw
+                    .media_thumbnail_404_fallback
+                    .unwrap_or(self.discovery.media_thumbnail_404_fallback),
                 media_preload_avatar_sizes: raw
                     .media_preload_avatar_sizes
                     .clone()
                     .unwrap_or_else(|| self.discovery.media_preload_avatar_sizes.clone()),
             };
 
-            let media = resolve_media_profile_config(&format!("proxies[{name}]"), &discovery)?;
+            let media = if mode.is_web() {
+                MediaProfileConfig {
+                    cache_enabled: false,
+                    preload_enabled: false,
+                    ..MediaProfileConfig::default()
+                }
+            } else {
+                resolve_media_profile_config(&format!("{section_label}[{name}]"), &discovery)?
+            };
+
+            let web = WebProxyConfig {
+                rewrite_redirects: raw.rewrite_redirects.unwrap_or(true),
+                rewrite_cookies: raw.rewrite_cookies.unwrap_or(true),
+                preserve_host,
+                upstream_headers: validate_custom_headers(
+                    &format!("{section_label}[{name}].upstream_headers"),
+                    raw.upstream_headers.as_ref(),
+                )?,
+                response_headers: validate_custom_headers(
+                    &format!("{section_label}[{name}].response_headers"),
+                    raw.response_headers.as_ref(),
+                )?,
+            };
 
             let route_hosts = collect_profile_route_hosts(
                 matrix_proxy_public_url.as_ref(),
                 matrix_proxy_public_auth_url.as_ref(),
-            );
+                raw.hosts.as_deref(),
+                &format!("{section_label}[{name}].hosts"),
+            )?;
 
             out.push(ProxyProfile {
                 name,
+                mode,
                 listen,
                 route_hosts,
                 is_default: raw.default,
@@ -1612,6 +1835,7 @@ impl Config {
                 discovery,
                 matrix_rtc,
                 media,
+                web,
                 parsed_rewrite_origins,
             });
         }
@@ -1652,7 +1876,8 @@ impl Config {
         upstream.upstream_auth_proxy_protocol = upstream
             .upstream_auth_proxy_protocol
             .or_else(|| upstream.auth_send_proxy_v2.map(bool_to_ppv2));
-        let parsed_rewrite_origins = validate_upstream("upstream", &mut upstream)?;
+        let parsed_rewrite_origins =
+            validate_upstream("upstream", ProxyMode::Matrix, &mut upstream)?;
         let _ = parse_http_url_opt(
             "discovery.identity_server_url",
             &self.discovery.identity_server_url,
@@ -1673,10 +1898,13 @@ impl Config {
         let route_hosts = collect_profile_route_hosts(
             matrix_proxy_public_url.as_ref(),
             matrix_proxy_public_auth_url.as_ref(),
-        );
+            None,
+            "server.hosts",
+        )?;
 
         Ok(ProxyProfile {
             name: "default".to_string(),
+            mode: ProxyMode::Matrix,
             listen,
             route_hosts,
             is_default: true,
@@ -1691,6 +1919,7 @@ impl Config {
             discovery: self.discovery.clone(),
             matrix_rtc,
             media,
+            web: WebProxyConfig::default(),
             parsed_rewrite_origins,
         })
     }
@@ -1824,6 +2053,7 @@ fn resolve_media_profile_config(
         preload_concurrency: discovery.media_preload_concurrency.clamp(1, 16),
         preload_max_item_mb: discovery.media_preload_max_item_mb.clamp(1, 64),
         preload_on_thumbnail: discovery.media_preload_on_thumbnail,
+        thumbnail_404_fallback: discovery.media_thumbnail_404_fallback,
         preload_avatar_sizes: avatar_sizes,
     })
 }
@@ -1892,7 +2122,11 @@ fn parse_matrix_rtc_url_list(label: &str, items: &[String]) -> Result<MatrixRtcD
     }
 }
 
-fn validate_upstream(prefix: &str, upstream: &mut UpstreamConfig) -> Result<Vec<String>> {
+fn validate_upstream(
+    prefix: &str,
+    mode: ProxyMode,
+    upstream: &mut UpstreamConfig,
+) -> Result<Vec<String>> {
     normalize_http_url_opt(&mut upstream.upstream_matrix_server_url);
     normalize_http_url_opt(&mut upstream.upstream_matrix_auth_url);
     normalize_opt_string(&mut upstream.upstream_matrix_server_name);
@@ -1901,7 +2135,13 @@ fn validate_upstream(prefix: &str, upstream: &mut UpstreamConfig) -> Result<Vec<
     normalize_opt_string(&mut upstream.outbound_proxy);
     upstream.outbound_no_proxy = normalize_no_proxy_list(&upstream.outbound_no_proxy);
 
-    if upstream.upstream_matrix_server_url.is_none()
+    if mode.is_web() {
+        if upstream.upstream_matrix_server_url.is_none() {
+            bail!(
+                "{prefix}: generic web proxy requires `upstream_url` (e.g. \"https://origin.example.com\")"
+            );
+        }
+    } else if upstream.upstream_matrix_server_url.is_none()
         && upstream.upstream_matrix_server_name.is_none()
     {
         bail!(
@@ -2031,10 +2271,32 @@ pub fn should_bypass_outbound_proxy(target_host: &str, no_proxy: &[String]) -> b
     false
 }
 
+fn validate_custom_headers(
+    label: &str,
+    raw: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<(String, String)>> {
+    let Some(map) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let name = k.trim();
+        let val = v.trim();
+        let _ = HeaderName::from_bytes(name.as_bytes())
+            .with_context(|| format!("invalid header name '{name}' in {label}"))?;
+        let _ = HeaderValue::from_str(val)
+            .with_context(|| format!("invalid header value for '{name}' in {label}"))?;
+        out.push((name.to_string(), val.to_string()));
+    }
+    Ok(out)
+}
+
 fn collect_profile_route_hosts(
     public_url: Option<&Url>,
     public_auth_url: Option<&Url>,
-) -> Vec<String> {
+    extra_hosts: Option<&[String]>,
+    hosts_label: &str,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -2048,7 +2310,40 @@ fn collect_profile_route_hosts(
             }
         }
     }
-    out
+
+    if let Some(list) = extra_hosts {
+        for raw in list {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = if trimmed.contains("://") {
+                let parsed = Url::parse(trimmed)
+                    .with_context(|| format!("invalid host URL '{trimmed}' in {hosts_label}"))?;
+                parsed
+                    .host_str()
+                    .ok_or_else(|| anyhow!("missing host in '{trimmed}' ({hosts_label})"))?
+                    .to_ascii_lowercase()
+            } else {
+                let h = strip_host_port(trimmed).to_ascii_lowercase();
+                if h.is_empty()
+                    || h.contains('/')
+                    || h.contains(' ')
+                    || (h.contains('*') && (!h.starts_with("*.") || h.len() <= 2))
+                {
+                    bail!(
+                        "invalid hostname or wildcard '{trimmed}' in {hosts_label} (expected e.g. 'example.com' or '*.example.com')"
+                    );
+                }
+                h
+            };
+            if seen.insert(normalized.clone()) {
+                out.push(normalized);
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 fn parse_trusted_proxies(raw_list: &[String]) -> Result<Vec<IpNet>> {

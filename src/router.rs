@@ -24,6 +24,9 @@ pub enum RouteTarget {
         upstream_path_and_query: String,
         stripped_prefix: bool,
     },
+    Web {
+        upstream_path_and_query: String,
+    },
 }
 
 /// Fast O(1) zero-allocation virtual-host router for one listening port (handles 1 dedicated profile OR N shared-port profiles).
@@ -163,6 +166,14 @@ pub fn classify_request(
         if rest == "/info" || rest == "/info/" {
             return RouteTarget::ProxyInfo;
         }
+    }
+
+    // Generic HTTPS/HTTP web reverse-proxy fast path: forward ALL application paths (including
+    // `/.well-known/*`, APIs, WebSockets, SSE) straight to the upstream origin with zero Matrix logic.
+    if profile.mode.is_web() {
+        return RouteTarget::Web {
+            upstream_path_and_query: pq,
+        };
     }
 
     // Dual-domain host routing within one profile (`public_url` + `public_auth_url`)

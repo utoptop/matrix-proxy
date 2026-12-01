@@ -1,0 +1,185 @@
+# =============================================================================
+# matrix-proxy v2.1.0 — 优化版通用 HTTPS Web 高性能同步转发配置模板
+# =============================================================================
+# 适用场景：
+#   1. 单进程同时代理「任意通用 HTTPS/HTTP Web 站点、API、WebSocket、SSE、gRPC」
+#      以及（可选）「Matrix 通讯服务」，共享端口按 Host 零分配 O(1) 自动分流。
+#   2. 极致低内存内核：
+#      - 1 核 VPS 自动启用单线程 current_thread 运行时（零跨线程 mimalloc 碎片）
+#      - 关闭 media_cache 纯流式零缓冲转发，稳态内存仅 ~8–15 MiB
+#      - 共享 Rustls 根证书 + TLS 1.3 1-RTT Session Ticket 复用 + Happy Eyeballs 异步 DNS
+#      - HTTP/2 自适应流控窗口（256 KiB 流 / 1 MiB 连接起步，按带宽动态放大）+ 15s PING 保活
+#      - Linux TCP_USER_TIMEOUT=15s 快速剔除半开死连接，支持 2 秒自动热重载
+#
+# 运维指令：
+#   配置预检 : docker exec matrix-proxy matrix-proxy --check-config --config /app/conf/config.toml
+#   零中断重载: 直接保存配置文件（2s 自动生效）/ docker kill -s HUP matrix-proxy / POST /_proxy/reload
+# =============================================================================
+
+
+# =============================================================================
+# 1. 服务监听与内核调优（[server] / [server.reload] / [server.tuning]）
+# =============================================================================
+[server]
+# 共享监听端口：
+# - 前置已有 HAProxy / Nginx / Caddy 终结 TLS 时：保持 "0.0.0.0:8080" 且 tls_cert/tls_key 留空
+# - 直接对外提供原生 HTTPS (TLS 1.3 + HTTP/2) 时：改为 "0.0.0.0:443" 并填写下方证书路径
+listen = "0.0.0.0:8080"
+
+# 入站 PROXY Protocol（"off" | "v1" | "v2"）：
+# - 前置 HAProxy 走纯 HTTP 回环反代时设 "off"
+# - 前置 HAProxy 四层/SNI 透传且配置 send-proxy-v2 时设 "v2"
+inbound_proxy_protocol = "off"
+
+# 原生 HTTPS 证书（PEM 格式；前置已有 HAProxy/Nginx 终结 TLS 时留空）
+# 证书续期后热重载模块会自动检测文件变更并零中断刷新证书！
+tls_cert = ""
+tls_key = ""
+
+# 仅采信来自 trusted_proxies 的 X-Forwarded-* / Forwarded / 入站 PROXY Protocol，防客户端伪造 IP
+trust_forwarded_headers = true
+trusted_proxies = [
+  "127.0.0.1/32",
+  "::1/128",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "fc00::/7",
+  "fe80::/10",
+]
+
+# 管理接口（/_proxy/health, /_proxy/info, /_proxy/metrics, POST /_proxy/reload）访问策略：
+# "trusted" = 仅本机/内网放行，公网访问返回 403
+expose_info = "trusted"
+
+[server.reload]
+enabled = true
+interval_secs = 2
+shutdown_grace_secs = 15
+
+# 极致低内存 + 低延迟连接池调优（单核 / 512M–1G VPS 推荐值）
+[server.tuning]
+max_concurrent_requests = 10000
+rate_limit_rps = 0                    # 0 = 交由前置 HAProxy 限流；独立对外时可设如 200
+rate_limit_burst = 200
+header_read_timeout_secs = 15
+max_rewrite_body_bytes = 2097152      # 2 MiB（仅 Matrix Auth 重写使用；Web 代理全程零缓冲透传）
+pool_max_idle_per_host = 16           # H2 单连接可复用 100+ 并发流，16 连接即可极省内存且高吞吐
+pool_idle_timeout_secs = 90           # 90 秒自动回收空闲上游 TLS 连接，避免闲置缓冲驻留内存
+proxy_protocol_pool_max_entries = 512 # 出站 PPv2 连接池上限，30 秒周期自动清理过期连接
+tcp_keepalive_secs = 15               # 配合 Linux TCP_USER_TIMEOUT=15s 快速剔除死链路
+tcp_nodelay = true                    # 关闭 Nagle 算法，最小化首字节时间 (TTFB)
+listen_backlog = 4096
+
+# 纯高速转发模式：关闭边缘媒体缓存（零 L1 内存缓存、零 L2 磁盘索引、零后台预加载扫描）
+[server.media_cache]
+enabled = false
+
+
+# =============================================================================
+# 2. 全局出站默认策略（[defaults]）
+# 所有 [[web_proxies]] 与 [[proxies]] 节点自动继承，节点内可按需逐项覆盖
+# =============================================================================
+[defaults]
+outbound_proxy = ""                   # 可填 "socks5h://127.0.0.1:1080" / "http://..." / "direct"
+outbound_no_proxy = [
+  "localhost",
+  "127.0.0.1",
+  "::1",
+  "10.0.0.0/8",
+  "100.64.0.0/10",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+]
+client_ip_mode = "replace"            # "replace"（覆写 X-Forwarded-For/X-Real-IP）| "append" | "off"
+upstream_proxy_protocol = "off"       # 公网第三方 HTTPS 源站必须为 "off"；自建支持 PPv2 源站可在节点内设 "v2"
+connect_timeout_secs = 10             # 上游 TCP + TLS 快速建连超时
+request_timeout_secs = 0              # 0 = 不限总时长，保障 WebSocket / SSE / 大文件流式同步传输
+danger_accept_invalid_certs = false
+
+
+# =============================================================================
+# 3. 通用 HTTPS Web 反向代理节点（[[web_proxies]]）
+# 特点：
+#   - 零缓冲流式透传（保留 gzip / br / zstd 原样压缩，支持全部 HTTP 方法、WebSocket、SSE、gRPC）
+#   - 零 Matrix 路由/CORS 劫持（/.well-known/*、OPTIONS 预检、CORS 响应头原样透传）
+#   - 自动预热上游 DNS 缓存，支持多域名/泛域名路由、重定向与 Cookie 域名重写、安全响应头注入
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 示例 1：标准公网 HTTPS 网站 / API 加速转发（自动重写 301/302 Location 与 Set-Cookie）
+# -----------------------------------------------------------------------------
+[[web_proxies]]
+name = "web-site"
+public_url = "https://web.example.com"
+# 可选：附加多域名或泛域名匹配（不写则自动提取 public_url 中的域名）
+# hosts = ["www.web.example.com", "*.web.example.com"]
+upstream_url = "https://origin.example.org"
+# 重写上游 301/302 Location 跳转与 Set-Cookie Domain，防止浏览器跳回源站域名
+rewrite_redirects = true
+rewrite_cookies = true
+# 可选：自定义注入给上游的请求头 / 注入给客户端的安全响应头
+[web_proxies.response_headers]
+Strict-Transport-Security = "max-age=31536000; includeSubDomains"
+X-Content-Type-Options = "nosniff"
+Referrer-Policy = "strict-origin-when-cross-origin"
+
+
+# -----------------------------------------------------------------------------
+# 示例 2：透传客户端原始 Host + 自建源站 PROXY Protocol v2（适合上游为多站点 Nginx/HAProxy）
+# -----------------------------------------------------------------------------
+# [[web_proxies]]
+# name = "origin-haproxy-apps"
+# public_url = "https://app.example.com"
+# hosts = ["api.example.com", "docs.example.com"]
+# upstream_url = "https://origin-node.example.net:8443"
+# # 保留客户端原始 Host 头（"preserve" 等价于 preserve_host = true）
+# upstream_host_header = "preserve"
+# # 将真实客户端 IP 与源端口通过 PROXY Protocol v2 传递给上游 HAProxy/Nginx
+# upstream_proxy_protocol = "v2"
+# outbound_proxy = "direct"
+# rewrite_redirects = true
+# rewrite_cookies = true
+# [web_proxies.upstream_headers]
+# X-Edge-Proxy = "dm-edge"
+
+
+# -----------------------------------------------------------------------------
+# 示例 3：带基础路径前缀的后端 API / 微服务 + WebSocket / SSE 实时流转发
+# -----------------------------------------------------------------------------
+# [[web_proxies]]
+# name = "realtime-api"
+# public_url = "https://api.example.com"
+# # 访问 https://api.example.com/events -> 自动转发至 https://backend.internal:8443/v1/events
+# upstream_url = "https://backend.internal:8443/v1"
+# danger_accept_invalid_certs = true     # 仅内网自签名证书源站开启
+# rewrite_redirects = false
+# rewrite_cookies = false
+
+
+# -----------------------------------------------------------------------------
+# 示例 4：独立端口直接终结原生 HTTPS (TLS 1.3 + HTTP/2) 的专用站点
+# -----------------------------------------------------------------------------
+# [[web_proxies]]
+# name = "direct-https-443"
+# listen = "0.0.0.0:443"
+# tls_cert = "/etc/certs/fullchain.pem"
+# tls_key = "/etc/certs/privkey.pem"
+# public_url = "https://portal.example.com"
+# upstream_url = "https://origin-portal.example.org"
+# strict_host_match = true
+
+
+# =============================================================================
+# 4. 可选：同端口混部 Matrix 代理节点（[[proxies]]）
+# Matrix 与 Web 节点可无缝共享同一个端口，完全互不干扰！
+# =============================================================================
+# [[proxies]]
+# name = "matrix-r"
+# matrix_proxy_public_url = "https://rs.example.com"
+# upstream_matrix_server_url = "https://r.example.org:8443"
+# upstream_matrix_auth_url = "https://r.example.org:8443"
+# upstream_matrix_server_name = "r.example.org"
+# upstream_matrix_proxy_protocol = "v2"
+# upstream_auth_proxy_protocol = "v2"
+# matrix_rtc_url = "https://jwt.example.com"

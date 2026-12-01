@@ -120,10 +120,10 @@ impl Ppv2Client {
             idle_timeout: Duration::from_secs(server.pool_idle_timeout_secs.max(10)),
             tcp_keepalive: Duration::from_secs(server.tcp_keepalive_secs),
             tcp_nodelay: server.tcp_nodelay,
-            max_entries: server.proxy_protocol_pool_max_entries.max(64),
-            h2_pool: Mutex::new(AHashMap::with_capacity(64)),
-            h1_pool: Mutex::new(AHashMap::with_capacity(16)),
-            in_flight: Arc::new(Mutex::new(AHashMap::with_capacity(32))),
+            max_entries: server.proxy_protocol_pool_max_entries.max(32),
+            h2_pool: Mutex::new(AHashMap::with_capacity(8)),
+            h1_pool: Mutex::new(AHashMap::with_capacity(4)),
+            in_flight: Arc::new(Mutex::new(AHashMap::with_capacity(8))),
             last_sweep: Mutex::new(Instant::now()),
             metrics,
         })
@@ -468,9 +468,9 @@ impl Ppv2Client {
             h2_builder
                 .timer(TokioTimer::new())
                 .adaptive_window(true)
-                .initial_stream_window_size(1024 * 1024)
-                .initial_connection_window_size(4 * 1024 * 1024)
-                .max_frame_size(32 * 1024)
+                .initial_stream_window_size(256 * 1024)
+                .initial_connection_window_size(1024 * 1024)
+                .max_frame_size(16 * 1024)
                 .keep_alive_interval(Duration::from_secs(15))
                 .keep_alive_timeout(Duration::from_secs(8))
                 .keep_alive_while_idle(true);
@@ -567,7 +567,7 @@ impl Ppv2Client {
     fn maybe_sweep_stale_pools(&self, now: Instant) {
         let should_sweep = {
             let mut last = self.last_sweep.lock();
-            if now.duration_since(*last) >= Duration::from_secs(60) {
+            if now.duration_since(*last) >= Duration::from_secs(30) {
                 *last = now;
                 true
             } else {
@@ -579,21 +579,23 @@ impl Ppv2Client {
         }
         {
             let mut pool = self.h2_pool.lock();
-            if pool.len() > 32 {
-                pool.retain(|_, v| {
-                    !v.sender.is_closed() && now.duration_since(v.last_used) < self.idle_timeout
-                });
+            pool.retain(|_, v| {
+                !v.sender.is_closed() && now.duration_since(v.last_used) < self.idle_timeout
+            });
+            if pool.capacity() > 64 && pool.len() * 4 < pool.capacity() {
+                pool.shrink_to(32);
             }
         }
         {
             let mut pool = self.h1_pool.lock();
-            if pool.len() > 32 {
-                pool.retain(|_, vec| {
-                    vec.retain(|e| {
-                        !e.sender.is_closed() && now.duration_since(e.last_used) < self.idle_timeout
-                    });
-                    !vec.is_empty()
+            pool.retain(|_, vec| {
+                vec.retain(|e| {
+                    !e.sender.is_closed() && now.duration_since(e.last_used) < self.idle_timeout
                 });
+                !vec.is_empty()
+            });
+            if pool.capacity() > 32 && pool.len() * 4 < pool.capacity() {
+                pool.shrink_to(16);
             }
         }
     }
