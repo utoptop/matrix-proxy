@@ -1,3 +1,4 @@
+use crate::config::UpstreamIpVersion;
 use crate::ppv2_client::configure_tcp_socket;
 use crate::ws::trim_ipv6_brackets;
 use ahash::AHashMap;
@@ -183,8 +184,27 @@ impl CachingDnsResolver {
         }
     }
 
+    /// Resolves `host` and orders/filters IP addresses according to `family`.
+    /// When `host` is an IP literal (IPv4 or IPv6), returns that literal directly unless
+    /// `family` strictly forbids that address family.
+    pub async fn resolve_ips_for_family(
+        self: &Arc<Self>,
+        host: &str,
+        family: UpstreamIpVersion,
+    ) -> Result<Vec<IpAddr>> {
+        let ips = self.resolve_ips(host).await?;
+        let ordered = order_ips_for_family(&ips, family);
+        if ordered.is_empty() {
+            return Err(anyhow!(
+                "no {} address available for upstream host '{host}'",
+                family.as_str()
+            ));
+        }
+        Ok(ordered)
+    }
+
     /// Connects a tuned TCP stream using cached DNS and Happy Eyeballs (RFC 8305) racing so
-    /// dual-stack or multi-A upstreams always complete on the lowest-latency reachable IP.
+    /// dual-stack or multi-A/AAAA upstreams always complete on the lowest-latency reachable IP.
     pub async fn connect_tcp_fast(
         self: &Arc<Self>,
         host: &str,
@@ -192,7 +212,20 @@ impl CachingDnsResolver {
         nodelay: bool,
         keepalive: Duration,
     ) -> Result<TcpStream> {
-        let ips = self.resolve_ips(host).await?;
+        self.connect_tcp_fast_with_family(host, port, nodelay, keepalive, UpstreamIpVersion::Auto)
+            .await
+    }
+
+    /// Connects a tuned TCP stream honoring `family` (`auto` / `prefer_ipv6` / `prefer_ipv4` / `ipv6` / `ipv4`).
+    pub async fn connect_tcp_fast_with_family(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        nodelay: bool,
+        keepalive: Duration,
+        family: UpstreamIpVersion,
+    ) -> Result<TcpStream> {
+        let ips = self.resolve_ips_for_family(host, family).await?;
         if ips.len() == 1 {
             let addr = SocketAddr::new(ips[0], port);
             let stream = TcpStream::connect(addr)
@@ -287,10 +320,89 @@ impl Resolve for CachingDnsResolver {
     }
 }
 
+/// Per-profile DNS resolver adapter for `reqwest` that shares the process-wide `CachingDnsResolver`
+/// while applying per-profile IP family selection (`auto` / `prefer_ipv6` / `ipv6` / `ipv4`) and
+/// optional pinned `(sni_hostname, ip)` mappings for literal IPv6/IPv4 HTTPS upstreams with SNI.
+pub struct ScopedDnsResolver {
+    inner: Arc<CachingDnsResolver>,
+    ip_version: UpstreamIpVersion,
+    pinned_hosts: Vec<(String, IpAddr)>,
+}
+
+impl ScopedDnsResolver {
+    pub fn new(
+        inner: Arc<CachingDnsResolver>,
+        ip_version: UpstreamIpVersion,
+        pinned_hosts: Vec<(String, IpAddr)>,
+    ) -> Self {
+        Self {
+            inner,
+            ip_version,
+            pinned_hosts,
+        }
+    }
+}
+
+impl Resolve for ScopedDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        if let Some((_, pinned_ip)) = self
+            .pinned_hosts
+            .iter()
+            .find(|(h, _)| h.eq_ignore_ascii_case(&host))
+        {
+            let addr = SocketAddr::new(*pinned_ip, 0);
+            return Box::pin(async move {
+                let iter: Addrs = Box::new(std::iter::once(addr));
+                Ok(iter)
+            });
+        }
+
+        let resolver = Arc::clone(&self.inner);
+        let ip_version = self.ip_version;
+        Box::pin(async move {
+            let ips = resolver
+                .resolve_ips_for_family(&host, ip_version)
+                .await
+                .map_err(|e| {
+                    Box::new(std::io::Error::other(e.to_string()))
+                        as Box<dyn std::error::Error + Send + Sync>
+                })?;
+            let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 /// Returns the shared process-wide async DNS cache singleton.
 pub fn global_dns_resolver() -> Arc<CachingDnsResolver> {
     static RESOLVER: OnceLock<Arc<CachingDnsResolver>> = OnceLock::new();
     Arc::clone(RESOLVER.get_or_init(|| Arc::new(CachingDnsResolver::new())))
+}
+
+/// Orders or filters a deduplicated IP slice according to `UpstreamIpVersion`.
+pub fn order_ips_for_family(ips: &[IpAddr], family: UpstreamIpVersion) -> Vec<IpAddr> {
+    match family {
+        UpstreamIpVersion::Auto | UpstreamIpVersion::PreferIpv4 => ips.to_vec(),
+        UpstreamIpVersion::Ipv4 => ips.iter().copied().filter(|ip| ip.is_ipv4()).collect(),
+        UpstreamIpVersion::Ipv6 => ips.iter().copied().filter(|ip| ip.is_ipv6()).collect(),
+        UpstreamIpVersion::PreferIpv6 => {
+            let v6: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv6()).collect();
+            let v4: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv4()).collect();
+            let mut out = Vec::with_capacity(v6.len() + v4.len());
+            let max_len = v6.len().max(v4.len());
+            for i in 0..max_len {
+                if let Some(&b) = v6.get(i) {
+                    out.push(b);
+                }
+                if let Some(&a) = v4.get(i) {
+                    out.push(a);
+                }
+            }
+            out
+        }
+    }
 }
 
 /// Interleaves IPv4 and IPv6 addresses (IPv4 first for predictable VPS routing, then IPv6,
@@ -357,5 +469,30 @@ mod tests {
         assert!(!first.is_empty());
         let second = resolver.resolve_ips("LOCALHOST").await.unwrap();
         assert_eq!(first.as_ref(), second.as_ref());
+    }
+
+    #[test]
+    fn order_ips_for_family_supports_v6_v4_and_prefer_v6() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+        let v6a = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1));
+        let v6b = IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 2));
+        let dual = vec![v4, v6a, v6b];
+
+        assert_eq!(
+            order_ips_for_family(&dual, UpstreamIpVersion::Auto),
+            vec![v4, v6a, v6b]
+        );
+        assert_eq!(
+            order_ips_for_family(&dual, UpstreamIpVersion::PreferIpv6),
+            vec![v6a, v4, v6b]
+        );
+        assert_eq!(
+            order_ips_for_family(&dual, UpstreamIpVersion::Ipv6),
+            vec![v6a, v6b]
+        );
+        assert_eq!(
+            order_ips_for_family(&dual, UpstreamIpVersion::Ipv4),
+            vec![v4]
+        );
     }
 }

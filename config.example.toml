@@ -106,8 +106,12 @@ outbound_no_proxy = [
   "192.168.0.0/16",
 ]
 
-# Client IP forwarding & outbound PROXY Protocol defaults:
+# Client IP forwarding, upstream IPv4/IPv6 family & outbound PROXY Protocol defaults:
 client_ip_mode = "replace"          # "replace" | "append" | "off"
+# Upstream IP family ("auto" | "prefer_ipv6" | "prefer_ipv4" | "ipv6" | "ipv4").
+# Supports IPv6-only domains (AAAA), dual-stack Happy Eyeballs, and literal IPv6 URLs like
+# `https://[2001:db8::1]:8443` (pair with `upstream_host_header = "origin.example.com"` for TLS SNI).
+upstream_ip_version = "auto"
 upstream_proxy_protocol = "off"     # "off" | "v1" | "v2" (MUST stay "off" for public servers)
 
 # Routing, rewriting & discovery defaults:

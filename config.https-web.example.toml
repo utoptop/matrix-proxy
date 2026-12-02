@@ -92,6 +92,9 @@ outbound_no_proxy = [
   "192.168.0.0/16",
 ]
 client_ip_mode = "replace"            # "replace"（覆写 X-Forwarded-For/X-Real-IP）| "append" | "off"
+# 上游 IPv4/IPv6 地址族策略："auto"（双栈 Happy Eyeballs）| "prefer_ipv6" | "prefer_ipv4" | "ipv6" | "ipv4"
+# 支持纯 IPv6 域名（AAAA）及字面量 IPv6（如 "https://[2001:db8::1]:8443"，搭配 upstream_host_header 自动用于 TLS SNI）
+upstream_ip_version = "auto"
 upstream_proxy_protocol = "off"       # 公网第三方 HTTPS 源站必须为 "off"；自建支持 PPv2 源站可在节点内设 "v2"
 connect_timeout_secs = 10             # 上游 TCP + TLS 快速建连超时
 request_timeout_secs = 0              # 0 = 不限总时长，保障 WebSocket / SSE / 大文件流式同步传输

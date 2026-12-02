@@ -1,5 +1,8 @@
 use crate::client_ip::{ClientInfo, apply_upstream_client_ip_headers, encode_proxy_protocol_proxy};
-use crate::config::{ProxyProfile, ProxyProtocol, ServerConfig, should_bypass_outbound_proxy};
+use crate::config::{
+    ProxyProfile, ProxyProtocol, ServerConfig, UpstreamIpVersion, should_bypass_outbound_proxy,
+    strip_host_port,
+};
 use crate::dns::global_dns_resolver;
 use crate::ppv2_client::BoxedStream;
 use crate::rewrite::RewriteEngine;
@@ -62,9 +65,11 @@ pub async fn proxy_websocket(
             server_cfg,
             profile.upstream.outbound_proxy.as_deref(),
             &profile.upstream.outbound_no_proxy,
+            profile.upstream.upstream_ip_version,
             tls_config,
             &host,
             port,
+            host_override,
             use_tls,
             outbound_proxy_protocol,
             if outbound_proxy_protocol.is_enabled() {
@@ -217,9 +222,11 @@ async fn connect_upstream_ws_stream(
     server_cfg: &ServerConfig,
     outbound_proxy: Option<&str>,
     outbound_no_proxy: &[String],
+    ip_version: UpstreamIpVersion,
     tls_config: &Arc<rustls::ClientConfig>,
     target_host: &str,
     target_port: u16,
+    host_override: Option<&str>,
     use_tls: bool,
     proxy_protocol: ProxyProtocol,
     pp_client_addr: Option<SocketAddr>,
@@ -244,7 +251,13 @@ async fn connect_upstream_ws_stream(
         (proxied, None)
     } else {
         let tcp = global_dns_resolver()
-            .connect_tcp_fast(clean_target, target_port, server_cfg.tcp_nodelay, keepalive)
+            .connect_tcp_fast_with_family(
+                clean_target,
+                target_port,
+                server_cfg.tcp_nodelay,
+                keepalive,
+                ip_version,
+            )
             .await
             .with_context(|| format!("TCP connect to {target_host}:{target_port} failed"))?;
         let peer = tcp.peer_addr().ok();
@@ -267,13 +280,32 @@ async fn connect_upstream_ws_stream(
     }
 
     let connector = TlsConnector::from(Arc::clone(tls_config));
-    let server_name = ServerName::try_from(clean_target.to_string())
-        .map_err(|_| anyhow!("invalid TLS SNI server name '{target_host}'"))?;
+    let sni_host = effective_tls_sni(target_host, host_override);
+    let server_name = ServerName::try_from(sni_host.clone())
+        .map_err(|_| anyhow!("invalid TLS SNI server name '{sni_host}'"))?;
     let tls_stream = connector
         .connect(server_name, stream)
         .await
         .with_context(|| format!("TLS handshake to {target_host}:{target_port} failed"))?;
     Ok(Box::new(tls_stream))
+}
+
+/// Selects the TLS SNI / certificate verification server name for an upstream connection.
+///
+/// When dialing a literal IPv6 or IPv4 upstream (e.g. `https://[2001:db8::1]:8443`) while
+/// `host_override` specifies a DNS hostname (e.g. `origin.example.com`), uses that hostname for
+/// TLS SNI and WebPKI certificate verification instead of the raw IP literal.
+pub fn effective_tls_sni(connect_host: &str, host_override: Option<&str>) -> String {
+    let clean_connect = trim_ipv6_brackets(connect_host.trim());
+    if clean_connect.parse::<IpAddr>().is_ok()
+        && let Some(ov) = host_override
+    {
+        let ov_host = trim_ipv6_brackets(strip_host_port(ov.trim()));
+        if !ov_host.is_empty() && ov_host.parse::<IpAddr>().is_err() {
+            return ov_host.to_string();
+        }
+    }
+    clean_connect.to_string()
 }
 
 pub fn fallback_dst_addr(host: &str, port: u16, src_hint: SocketAddr) -> SocketAddr {

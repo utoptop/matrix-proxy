@@ -3483,11 +3483,14 @@ async fn matrix_root_page_renders_unified_ui_while_web_root_and_host_override_wo
     );
     let body_bytes = r_get.into_body().collect().await.unwrap().to_bytes();
     let html = std::str::from_utf8(&body_bytes).unwrap();
-    assert!(html.contains("https://mx.example.com"));
-    assert!(html.contains("@user:example.org"));
-    assert!(html.contains("mx-ui"));
-    assert!(html.contains("代理运行中"));
+    assert!(html.contains("代理服务运行中"));
+    assert!(html.contains("Matrix Proxy Running"));
+    // Strict zero-leakage: must NOT disclose upstream server name, profile name, RTC, URLs, or JS.
+    assert!(!html.contains("example.org"));
+    assert!(!html.contains("mx-ui"));
+    assert!(!html.contains("rtc.example.org"));
     assert!(!html.contains(&mx_url));
+    assert!(!html.contains("<script"));
     assert_eq!(mx_root_hits.load(Ordering::SeqCst), 0);
 
     // 2. Matrix proxy `HEAD /` returns 200 OK with empty body and matching Content-Length.
@@ -3620,4 +3623,202 @@ async fn matrix_root_page_renders_unified_ui_while_web_root_and_host_override_wo
         redir_cookie.contains("session=xyz") && !redir_cookie.contains("canonical.origin.test"),
         "expected rewritten host-only cookie, got: {redir_cookie}"
     );
+}
+
+#[tokio::test]
+async fn ipv6_upstream_supports_matrix_web_ppv2_and_sni_helpers() {
+    use matrix_proxy::client_ip::read_ppv2_header;
+    use matrix_proxy::config::strip_host_port;
+    use matrix_proxy::ws::effective_tls_sni;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Unit checks for IPv6 SNI selection, host stripping, and bare IPv6 URL normalization.
+    assert_eq!(
+        effective_tls_sni("[2001:db8::1]", Some("origin.example.com:8443")),
+        "origin.example.com"
+    );
+    assert_eq!(effective_tls_sni("[2001:db8::1]", None), "2001:db8::1");
+    assert_eq!(
+        effective_tls_sni("origin.example.com", Some("other.example.com")),
+        "origin.example.com"
+    );
+    assert_eq!(strip_host_port("2001:db8::1"), "2001:db8::1");
+    assert_eq!(strip_host_port("[2001:db8::1]:8443"), "[2001:db8::1]");
+
+    let bare_v6_cfg = Config::from_toml_str(
+        r#"
+        [[web_proxies]]
+        name = "bare-v6"
+        hosts = ["v6.example.com"]
+        upstream_url = "2001:db8::1"
+        upstream_ip_version = "ipv6"
+        upstream_host_header = "origin.example.com"
+        "#,
+    )
+    .unwrap();
+    let bare_v6_rt = bare_v6_cfg.into_runtime().unwrap();
+    assert_eq!(
+        bare_v6_rt.listeners[0].profiles[0]
+            .upstream
+            .upstream_matrix_server_url
+            .as_deref(),
+        Some("https://[2001:db8::1]")
+    );
+
+    // 2. Real IPv6 loopback `[::1]` integration test (skip network bind only if runner lacks IPv6 lo).
+    let Ok(v6_http_listener) = TcpListener::bind("[::1]:0").await else {
+        return;
+    };
+    let v6_http_port = v6_http_listener.local_addr().unwrap().port();
+
+    let mock_v6 = Router::new()
+        .route(
+            "/_matrix/client/versions",
+            get(|| async { r#"{"versions":["v1.12"],"transport":"ipv6"}"# }),
+        )
+        .route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                let host = headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                format!("V6-WEB-ROOT:host={host}")
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(v6_http_listener, mock_v6).await;
+    });
+
+    // Real IPv6 PROXY Protocol v2 mock upstream on `[::1]:0`.
+    let v6_pp_listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let v6_pp_port = v6_pp_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = v6_pp_listener.accept().await {
+            tokio::spawn(async move {
+                let seen_client = read_ppv2_header(&mut stream).await.ok().flatten();
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let ip_str = seen_client
+                    .map(|s| s.ip().to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                let body = format!(r#"{{"versions":["v1.12"],"ppv2_client":"{ip_str}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let toml_cfg = format!(
+        r#"
+        [server]
+        listen = "127.0.0.1:0"
+        trust_forwarded_headers = true
+        trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+        [[proxies]]
+        name = "mx-v6"
+        matrix_proxy_public_url = "https://mx-v6.example.com"
+        upstream_matrix_server_url = "http://[::1]:{v6_http_port}"
+        upstream_matrix_auth_url = "http://[::1]:{v6_http_port}"
+        upstream_ip_version = "ipv6"
+
+        [[proxies]]
+        name = "mx-v6-pp"
+        matrix_proxy_public_url = "https://mx-v6-pp.example.com"
+        upstream_matrix_server_url = "http://[::1]:{v6_pp_port}"
+        upstream_matrix_auth_url = "http://[::1]:{v6_pp_port}"
+        upstream_ip_version = "ipv6"
+        upstream_matrix_proxy_protocol = "v2"
+
+        [[web_proxies]]
+        name = "web-v6"
+        hosts = ["web-v6.example.com"]
+        upstream_url = "http://[::1]:{v6_http_port}"
+        upstream_ip_version = "ipv6"
+        upstream_host_header = "v6-origin.example.com"
+        "#
+    );
+    let cfg = Config::from_toml_str(&toml_cfg).unwrap();
+    let app = build_single_listener_app(cfg).await;
+
+    // 2a. Matrix over literal IPv6.
+    let r_mx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/versions")
+                .header(header::HOST, "mx-v6.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mx.status(), StatusCode::OK);
+    let mx_json: Value =
+        serde_json::from_slice(&r_mx.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(mx_json["transport"], "ipv6");
+
+    // 2b. Web proxy over literal IPv6 with Host override (root `/` untouched!).
+    let r_web = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "web-v6.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_web.status(), StatusCode::OK);
+    assert_eq!(
+        r_web
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"V6-WEB-ROOT:host=v6-origin.example.com"
+    );
+
+    // 2c. PPv2 over literal IPv6 carrying both IPv4 and IPv6 real client IPs cleanly.
+    let r_pp_v4 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/versions")
+                .header(header::HOST, "mx-v6-pp.example.com")
+                .header("x-forwarded-for", "203.0.113.42")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pp_v4.status(), StatusCode::OK);
+    let pp_v4_json: Value =
+        serde_json::from_slice(&r_pp_v4.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pp_v4_json["ppv2_client"], "203.0.113.42");
+
+    let r_pp_v6 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_matrix/client/versions")
+                .header(header::HOST, "mx-v6-pp.example.com")
+                .header("x-forwarded-for", "2001:db8::99")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_pp_v6.status(), StatusCode::OK);
+    let pp_v6_json: Value =
+        serde_json::from_slice(&r_pp_v6.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(pp_v6_json["ppv2_client"], "2001:db8::99");
 }

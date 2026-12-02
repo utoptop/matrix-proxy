@@ -1,9 +1,10 @@
 use crate::client_ip::{encode_proxy_protocol_local, encode_proxy_protocol_proxy};
-use crate::config::{ProxyProtocol, ServerConfig, should_bypass_outbound_proxy};
+use crate::config::{ProxyProtocol, ServerConfig, UpstreamIpVersion, should_bypass_outbound_proxy};
 use crate::dns::global_dns_resolver;
 use crate::metrics::ProxyMetrics;
 use crate::ws::{
-    build_client_tls_config, connect_via_proxy, fallback_dst_addr, trim_ipv6_brackets,
+    build_client_tls_config, connect_via_proxy, effective_tls_sni, fallback_dst_addr,
+    trim_ipv6_brackets,
 };
 use ahash::AHashMap;
 use anyhow::{Context, Result, anyhow};
@@ -35,6 +36,7 @@ struct PoolKey {
     scheme: String,
     host: String,
     port: u16,
+    tls_sni: String,
     proto: ProxyProtocol,
     client_ip: Option<IpAddr>,
 }
@@ -63,6 +65,7 @@ pub struct Ppv2Client {
     tls_config: Arc<rustls::ClientConfig>,
     outbound_proxy: Option<Url>,
     outbound_no_proxy: Vec<String>,
+    ip_version: UpstreamIpVersion,
     connect_timeout: Duration,
     idle_timeout: Duration,
     tcp_keepalive: Duration,
@@ -96,10 +99,12 @@ impl Drop for InFlightGuard {
 }
 
 impl Ppv2Client {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         server: &ServerConfig,
         outbound_proxy: Option<&str>,
         outbound_no_proxy: Vec<String>,
+        ip_version: UpstreamIpVersion,
         connect_timeout_secs: u64,
         danger_accept_invalid_certs: bool,
         metrics: Option<Arc<ProxyMetrics>>,
@@ -116,6 +121,7 @@ impl Ppv2Client {
             tls_config,
             outbound_proxy: proxy_url,
             outbound_no_proxy,
+            ip_version,
             connect_timeout: Duration::from_secs(connect_timeout_secs.max(1)),
             idle_timeout: Duration::from_secs(server.pool_idle_timeout_secs.max(10)),
             tcp_keepalive: Duration::from_secs(server.tcp_keepalive_secs),
@@ -152,11 +158,17 @@ impl Ppv2Client {
             .port_or_known_default()
             .ok_or_else(|| anyhow!("missing upstream port in {target_url}"))?;
         let use_tls = target_url.scheme().eq_ignore_ascii_case("https");
+        let tls_sni = if use_tls {
+            effective_tls_sni(&host, host_override)
+        } else {
+            String::new()
+        };
 
         let key = PoolKey {
             scheme: target_url.scheme().to_ascii_lowercase(),
             host: host.clone(),
             port,
+            tls_sni,
             proto,
             client_ip: client_addr.map(|s| s.ip()),
         };
@@ -456,7 +468,7 @@ impl Ppv2Client {
         // Cold path: open TCP -> send PROXY Protocol header -> TLS handshake (ALPN h2,http/1.1) -> HTTP handshake.
         let (stream, is_h2) = tokio::time::timeout(
             self.connect_timeout,
-            self.connect_pp_stream(host, port, use_tls, proto, client_addr),
+            self.connect_pp_stream(host, port, &key.tls_sni, use_tls, proto, client_addr),
         )
         .await
         .with_context(|| format!("PROXY Protocol {proto} connect timeout to {host}:{port}"))??;
@@ -507,6 +519,7 @@ impl Ppv2Client {
         &self,
         host: &str,
         port: u16,
+        tls_sni: &str,
         use_tls: bool,
         proto: ProxyProtocol,
         client_addr: Option<SocketAddr>,
@@ -528,7 +541,13 @@ impl Ppv2Client {
             (proxied, None)
         } else {
             let tcp = global_dns_resolver()
-                .connect_tcp_fast(clean_host, port, self.tcp_nodelay, self.tcp_keepalive)
+                .connect_tcp_fast_with_family(
+                    clean_host,
+                    port,
+                    self.tcp_nodelay,
+                    self.tcp_keepalive,
+                    self.ip_version,
+                )
                 .await
                 .with_context(|| format!("TCP connect to {host}:{port} failed"))?;
             let peer = tcp.peer_addr().ok();
@@ -554,8 +573,13 @@ impl Ppv2Client {
         }
 
         let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-        let sni = ServerName::try_from(clean_host.to_string())
-            .map_err(|_| anyhow!("invalid TLS SNI host '{host}'"))?;
+        let sni_target = if tls_sni.is_empty() {
+            clean_host
+        } else {
+            tls_sni
+        };
+        let sni = ServerName::try_from(sni_target.to_string())
+            .map_err(|_| anyhow!("invalid TLS SNI host '{sni_target}'"))?;
         let tls_stream = connector.connect(sni, stream).await.with_context(|| {
             format!("TLS handshake to {host}:{port} failed after PROXY Protocol {proto} header")
         })?;

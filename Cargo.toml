@@ -1,6 +1,6 @@
 [package]
 name = "matrix-proxy"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 description = "Ultra-low-memory high-performance multi-tenant Rust reverse proxy for Matrix (Client-Server & MAS/OIDC) and generic HTTPS web services with H2/TLS 1.3 resumption, WebSocket/SSE streaming, async DNS, hot reload, and PROXY Protocol v1/v2"
 license = "MIT"

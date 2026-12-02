@@ -777,6 +777,12 @@ fn bind_high_perf_listener(addr: SocketAddr, backlog: u32) -> Result<TcpListener
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
         .with_context(|| format!("failed to create socket for {addr}"))?;
+    if let SocketAddr::V6(v6) = addr
+        && v6.ip().is_unspecified()
+    {
+        // Enable consistent dual-stack IPv4+IPv6 listening on `[::]:port` across Linux and macOS.
+        let _ = socket.set_only_v6(false);
+    }
     socket
         .set_reuse_address(true)
         .context("failed to set SO_REUSEADDR")?;
@@ -1061,10 +1067,11 @@ fn run_check_config(config_path: Option<&Path>) -> Result<()> {
                     p.route_hosts.join(",")
                 };
                 println!(
-                    "    - {} [web] | hosts=[{}] -> upstream={} | preserve_host={} | redirects={} | cookies={} | outbound_proxy={} | pp={}",
+                    "    - {} [web] | hosts=[{}] -> upstream={} | ip={} | preserve_host={} | redirects={} | cookies={} | outbound_proxy={} | pp={}",
                     p.name,
                     hosts,
                     hs,
+                    p.upstream.upstream_ip_version,
                     p.web.preserve_host,
                     p.web.rewrite_redirects,
                     p.web.rewrite_cookies,
@@ -1073,10 +1080,11 @@ fn run_check_config(config_path: Option<&Path>) -> Result<()> {
                 );
             } else {
                 println!(
-                    "    - {} [matrix] | public={} -> upstream={} | auth_proxy={} | mrtc={} | media_preload={} | outbound_proxy={} | pp={}/{}",
+                    "    - {} [matrix] | public={} -> upstream={} | ip={} | auth_proxy={} | mrtc={} | media_preload={} | outbound_proxy={} | pp={}/{}",
                     p.name,
                     pub_url,
                     hs,
+                    p.upstream.upstream_ip_version,
                     p.discovery.auth_proxy_mode,
                     p.matrix_rtc.summary(),
                     if runtime.server.media_cache.enabled

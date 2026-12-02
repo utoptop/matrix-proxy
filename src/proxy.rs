@@ -1,10 +1,11 @@
 use crate::client_ip::{ClientInfo, InboundPeer, IpRateLimiter, apply_upstream_client_ip_headers};
 use crate::config::{
     AuthProxyMode, ExposeInfoMode, ListenerPlan, ProxyProfile, ProxyProtocol, RuntimeConfig,
-    ServerConfig, normalized_base_url, redact_proxy_url, should_bypass_outbound_proxy,
+    ServerConfig, UpstreamIpVersion, normalized_base_url, redact_proxy_url,
+    should_bypass_outbound_proxy, strip_host_port,
 };
 use crate::discovery::{DiscoveryManager, ResolvedUpstreams};
-use crate::dns::global_dns_resolver;
+use crate::dns::{ScopedDnsResolver, global_dns_resolver};
 use crate::media_cache::{
     CacheKey, CompactMeta, IMMUTABLE_MEDIA_CACHE_CONTROL, InFlightGuard, InFlightOutcome,
     MAX_PRELOAD_SCAN_RAW_BYTES, MAX_THUMBNAIL_FALLBACK_BYTES, MediaCache, MediaCacheTeeStream,
@@ -20,6 +21,7 @@ use crate::root_page::build_matrix_root_response;
 use crate::router::{RouteTarget, VhostRouter, classify_request, extract_request_host};
 use crate::ws::{
     build_client_tls_config, build_client_tls_config_owned, is_websocket_upgrade, proxy_websocket,
+    trim_ipv6_brackets,
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
@@ -105,6 +107,8 @@ struct SharedClientKey {
     outbound_proxy: Option<String>,
     outbound_proxy_direct: bool,
     outbound_no_proxy: Vec<String>,
+    ip_version: UpstreamIpVersion,
+    pinned_sni_hosts: Vec<(String, IpAddr)>,
     connect_timeout_secs: u64,
     request_timeout_secs: u64,
     danger_accept_invalid_certs: bool,
@@ -135,32 +139,59 @@ impl ClientPoolRegistry {
         let needs_matrix_clients = !profile.mode.is_web();
         let needs_well_known_client =
             needs_matrix_clients && profile.upstream.upstream_matrix_server_name.is_some();
+        let pinned_sni_hosts = collect_pinned_sni_hosts(profile);
         let key = SharedClientKey {
             outbound_proxy: profile.upstream.outbound_proxy.clone(),
             outbound_proxy_direct: profile.upstream.outbound_proxy_direct,
             outbound_no_proxy: profile.upstream.outbound_no_proxy.clone(),
+            ip_version: profile.upstream.upstream_ip_version,
+            pinned_sni_hosts: pinned_sni_hosts.clone(),
             connect_timeout_secs: profile.upstream.connect_timeout_secs,
             request_timeout_secs: profile.upstream.request_timeout_secs,
             danger_accept_invalid_certs: profile.upstream.danger_accept_invalid_certs,
         };
         if let Some(existing) = self.bundles.get_mut(&key) {
             if needs_matrix_clients && existing.rewrite_client.is_none() {
-                existing.rewrite_client = Some(build_http_client(server, profile, true, false)?);
+                existing.rewrite_client = Some(build_http_client(
+                    server,
+                    profile,
+                    &pinned_sni_hosts,
+                    true,
+                    false,
+                )?);
             }
             if needs_well_known_client && existing.well_known_client.is_none() {
-                existing.well_known_client = Some(build_http_client(server, profile, true, true)?);
+                existing.well_known_client = Some(build_http_client(
+                    server,
+                    profile,
+                    &pinned_sni_hosts,
+                    true,
+                    true,
+                )?);
             }
             return Ok(existing.clone());
         }
         let bundle = SharedClientBundle {
-            stream_client: build_http_client(server, profile, false, false)?,
+            stream_client: build_http_client(server, profile, &pinned_sni_hosts, false, false)?,
             rewrite_client: if needs_matrix_clients {
-                Some(build_http_client(server, profile, true, false)?)
+                Some(build_http_client(
+                    server,
+                    profile,
+                    &pinned_sni_hosts,
+                    true,
+                    false,
+                )?)
             } else {
                 None
             },
             well_known_client: if needs_well_known_client {
-                Some(build_http_client(server, profile, true, true)?)
+                Some(build_http_client(
+                    server,
+                    profile,
+                    &pinned_sni_hosts,
+                    true,
+                    true,
+                )?)
             } else {
                 None
             },
@@ -223,6 +254,7 @@ impl ProxyInstance {
                 server,
                 profile.upstream.outbound_proxy.as_deref(),
                 profile.upstream.outbound_no_proxy.clone(),
+                profile.upstream.upstream_ip_version,
                 profile.upstream.connect_timeout_secs,
                 profile.upstream.danger_accept_invalid_certs,
                 metrics.clone(),
@@ -514,6 +546,11 @@ impl ListenerState {
                             "/_matrix/client/versions",
                         );
                         let host_ov = inst.profile.upstream.upstream_matrix_host_header.clone();
+                        let warm_url = reqwest_url_for_sni(
+                            &warm_url,
+                            host_ov.as_deref(),
+                            inst.profile.upstream.outbound_proxy.is_some(),
+                        );
                         tokio::spawn(async move {
                             let mut req = warm_client.get(warm_url).timeout(Duration::from_secs(5));
                             if let Some(h) = host_ov {
@@ -575,9 +612,84 @@ pub fn build_live_listener_router(live: Arc<LiveListener>) -> Router {
     Router::new().fallback(any(handle_request)).with_state(live)
 }
 
+fn collect_pinned_sni_hosts(profile: &ProxyProfile) -> Vec<(String, IpAddr)> {
+    if profile.upstream.outbound_proxy.is_some() {
+        return Vec::new();
+    }
+    let mut pins = Vec::new();
+    let pairs = [
+        (
+            profile.upstream.upstream_matrix_server_url.as_deref(),
+            profile.upstream.upstream_matrix_host_header.as_deref(),
+        ),
+        (
+            profile.upstream.upstream_matrix_auth_url.as_deref(),
+            profile.upstream.upstream_auth_host_header.as_deref(),
+        ),
+    ];
+    for (url_opt, host_ov_opt) in pairs {
+        let (Some(raw_url), Some(host_ov)) = (url_opt, host_ov_opt) else {
+            continue;
+        };
+        let Ok(parsed) = Url::parse(raw_url) else {
+            continue;
+        };
+        if !parsed.scheme().eq_ignore_ascii_case("https") {
+            continue;
+        }
+        let Some(raw_host) = parsed.host_str() else {
+            continue;
+        };
+        let Ok(ip) = trim_ipv6_brackets(raw_host).parse::<IpAddr>() else {
+            continue;
+        };
+        let sni_host = trim_ipv6_brackets(strip_host_port(host_ov.trim())).to_ascii_lowercase();
+        if !sni_host.is_empty()
+            && sni_host.parse::<IpAddr>().is_err()
+            && !pins.iter().any(|(h, _)| h == &sni_host)
+        {
+            pins.push((sni_host, ip));
+        }
+    }
+    pins
+}
+
+/// Rewrites an HTTPS literal-IP URL (`https://[2001:db8::1]:8443/path`) to use its pinned DNS SNI
+/// host (`https://origin.example.com:8443/path`) for `reqwest` so TLS SNI and WebPKI certificate
+/// verification target the DNS name while `ScopedDnsResolver` connects directly to the literal IP.
+fn reqwest_url_for_sni(
+    target_url: &Url,
+    host_override: Option<&str>,
+    has_outbound_proxy: bool,
+) -> Url {
+    if has_outbound_proxy || !target_url.scheme().eq_ignore_ascii_case("https") {
+        return target_url.clone();
+    }
+    let Some(host_ov) = host_override else {
+        return target_url.clone();
+    };
+    let Some(raw_host) = target_url.host_str() else {
+        return target_url.clone();
+    };
+    if trim_ipv6_brackets(raw_host).parse::<IpAddr>().is_err() {
+        return target_url.clone();
+    }
+    let sni_host = trim_ipv6_brackets(strip_host_port(host_ov.trim()));
+    if sni_host.is_empty() || sni_host.parse::<IpAddr>().is_ok() {
+        return target_url.clone();
+    }
+    let mut rewritten = target_url.clone();
+    if rewritten.set_host(Some(sni_host)).is_ok() {
+        rewritten
+    } else {
+        target_url.clone()
+    }
+}
+
 fn build_http_client(
     server: &ServerConfig,
     profile: &ProxyProfile,
+    pinned_sni_hosts: &[(String, IpAddr)],
     auto_decompress: bool,
     follow_redirects: bool,
 ) -> Result<reqwest::Client> {
@@ -590,9 +702,14 @@ fn build_http_client(
         profile.upstream.danger_accept_invalid_certs,
         &[b"h2".as_slice(), b"http/1.1".as_slice()],
     )?;
+    let dns_resolver = Arc::new(ScopedDnsResolver::new(
+        global_dns_resolver(),
+        profile.upstream.upstream_ip_version,
+        pinned_sni_hosts.to_vec(),
+    ));
     let mut builder = reqwest::Client::builder()
         .redirect(redirect_policy)
-        .dns_resolver(global_dns_resolver())
+        .dns_resolver(dns_resolver)
         .use_preconfigured_tls(tls_cfg)
         .connect_timeout(Duration::from_secs(
             profile.upstream.connect_timeout_secs.max(1),
@@ -865,7 +982,7 @@ async fn handle_request(
             );
         }
         RouteTarget::MatrixRootPage => {
-            return build_matrix_root_response(&inst.profile, &public, &method);
+            return build_matrix_root_response(&method);
         }
         _ => {}
     }
@@ -1073,6 +1190,7 @@ fn handle_listener_summary_info(
                     "rewrite_redirects": inst.profile.web.rewrite_redirects,
                     "rewrite_cookies": inst.profile.web.rewrite_cookies,
                     "outbound_proxy": inst.profile.upstream.outbound_proxy.as_deref().map(redact_proxy_url),
+                    "upstream_ip_version": inst.profile.upstream.upstream_ip_version,
                     "upstream_proxy_protocol": inst.profile.matrix_proxy_protocol(),
                     "client_ip_mode": inst.profile.upstream.client_ip_mode,
                 })
@@ -1084,6 +1202,7 @@ fn handle_listener_summary_info(
                     "default": inst.profile.is_default,
                     "matrix_proxy_public_url": inst.profile.matrix_proxy_public_url.as_ref().map(normalized_base_url),
                     "outbound_proxy": inst.profile.upstream.outbound_proxy.as_deref().map(redact_proxy_url),
+                    "upstream_ip_version": inst.profile.upstream.upstream_ip_version,
                     "auth_proxy_mode": inst.profile.discovery.auth_proxy_mode,
                     "matrix_root_page": inst.profile.routing.matrix_root_page,
                     "matrix_rtc": inst.profile.matrix_rtc.info_json(),
@@ -1480,9 +1599,14 @@ async fn fetch_metadata_json(
             .await;
     }
 
+    let reqwest_url = reqwest_url_for_sni(
+        url,
+        host_override,
+        inst.profile.upstream.outbound_proxy.is_some(),
+    );
     let mut builder = inst
         .rewrite_client()
-        .get(url.clone())
+        .get(reqwest_url)
         .timeout(Duration::from_secs(15))
         .header(reqwest::header::ACCEPT_ENCODING, "identity");
 
@@ -1909,7 +2033,12 @@ async fn forward_request(
         &inst.stream_client
     };
 
-    let mut upstream_req = http_client.request(parts.method, target_url.clone());
+    let reqwest_url = reqwest_url_for_sni(
+        &target_url,
+        host_override,
+        inst.profile.upstream.outbound_proxy.is_some(),
+    );
+    let mut upstream_req = http_client.request(parts.method, reqwest_url);
     if let Some(host_ov) = host_override {
         upstream_req = upstream_req.header(reqwest::header::HOST, host_ov);
     }
@@ -2199,10 +2328,15 @@ async fn try_thumbnail_404_download_fallback(
         );
     }
 
+    let reqwest_dl_url = reqwest_url_for_sni(
+        &dl_url,
+        host_override,
+        ctx.inst.profile.upstream.outbound_proxy.is_some(),
+    );
     let mut req_b = ctx
         .inst
         .stream_client
-        .request(ctx.method.clone(), dl_url)
+        .request(ctx.method.clone(), reqwest_dl_url)
         .timeout(fb_timeout);
     if let Some(host_ov) = host_override {
         req_b = req_b.header(reqwest::header::HOST, host_ov);

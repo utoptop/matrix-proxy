@@ -5,9 +5,49 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use url::Url;
+
+/// IP address family preference for upstream connections (`reqwest`, `Ppv2Client`, and WebSockets).
+/// - `auto` (default): dual-stack Happy Eyeballs (supports IPv4-only, IPv6-only, and dual-stack upstreams).
+/// - `prefer_ipv6` (`prefer_v6`): probe IPv6 (AAAA) first with 75ms Happy Eyeballs fallback to IPv4.
+/// - `prefer_ipv4` (`prefer_v4`): probe IPv4 (A) first with 75ms Happy Eyeballs fallback to IPv6.
+/// - `ipv6` (`v6` / `6`): connect strictly over IPv6 (AAAA records or IPv6 literals only).
+/// - `ipv4` (`v4` / `4`): connect strictly over IPv4 (A records or IPv4 literals only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamIpVersion {
+    #[default]
+    #[serde(alias = "dual", alias = "dual_stack")]
+    Auto,
+    #[serde(alias = "prefer_v6", alias = "v6_first")]
+    PreferIpv6,
+    #[serde(alias = "prefer_v4", alias = "v4_first")]
+    PreferIpv4,
+    #[serde(alias = "v6", alias = "6", alias = "ipv6_only")]
+    Ipv6,
+    #[serde(alias = "v4", alias = "4", alias = "ipv4_only")]
+    Ipv4,
+}
+
+impl UpstreamIpVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PreferIpv6 => "prefer_ipv6",
+            Self::PreferIpv4 => "prefer_ipv4",
+            Self::Ipv6 => "ipv6",
+            Self::Ipv4 => "ipv4",
+        }
+    }
+}
+
+impl std::fmt::Display for UpstreamIpVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Operating mode of a proxy profile:
 /// - `matrix` (default for `[[proxies]]`): full Matrix Client-Server + MAS/OIDC + `.well-known` + optional media cache.
@@ -431,6 +471,9 @@ pub struct ProxyDefaultsConfig {
     pub upstream_auth_proxy_protocol: Option<ProxyProtocol>,
     #[serde(alias = "rewrite_origins")]
     pub upstream_rewrite_origins: Option<Vec<String>>,
+    /// IP address family preference for upstream connections (`"auto"` | `"prefer_ipv6"` | `"prefer_ipv4"` | `"ipv6"` | `"ipv4"`).
+    #[serde(alias = "ip_version", alias = "upstream_ip_family")]
+    pub upstream_ip_version: Option<UpstreamIpVersion>,
     pub connect_timeout_secs: Option<u64>,
     pub request_timeout_secs: Option<u64>,
     pub danger_accept_invalid_certs: Option<bool>,
@@ -604,6 +647,9 @@ pub struct UpstreamConfig {
     pub upstream_auth_host_header: Option<String>,
     #[serde(alias = "rewrite_origins")]
     pub upstream_rewrite_origins: Vec<String>,
+    /// IP address family preference for upstream connections (`"auto"` | `"prefer_ipv6"` | `"prefer_ipv4"` | `"ipv6"` | `"ipv4"`).
+    #[serde(alias = "ip_version", alias = "upstream_ip_family")]
+    pub upstream_ip_version: UpstreamIpVersion,
     pub outbound_proxy: Option<String>,
     pub outbound_no_proxy: Vec<String>,
     /// Internal marker set when `outbound_proxy` explicitly specifies `"direct"` / `"none"` / `"off"`.
@@ -641,6 +687,7 @@ impl Default for UpstreamConfig {
             upstream_matrix_host_header: None,
             upstream_auth_host_header: None,
             upstream_rewrite_origins: Vec::new(),
+            upstream_ip_version: UpstreamIpVersion::Auto,
             outbound_proxy: None,
             outbound_no_proxy: Vec::new(),
             outbound_proxy_direct: false,
@@ -800,6 +847,9 @@ pub struct ProxyProfileInput {
     pub response_headers: Option<BTreeMap<String, String>>,
     #[serde(alias = "rewrite_origins")]
     pub upstream_rewrite_origins: Option<Vec<String>>,
+    /// Optional per-profile IP family override (`"auto"` | `"prefer_ipv6"` | `"prefer_ipv4"` | `"ipv6"` | `"ipv4"`).
+    #[serde(alias = "ip_version", alias = "upstream_ip_family")]
+    pub upstream_ip_version: Option<UpstreamIpVersion>,
     /// Optional per-profile outbound proxy override (`http://`, `https://`, `socks5://`, `socks5h://`, or `"direct"` to bypass global `[defaults].outbound_proxy`).
     pub outbound_proxy: Option<String>,
     /// Optional per-profile `outbound_no_proxy` override (inherits `[defaults].outbound_no_proxy` when omitted).
@@ -1080,6 +1130,9 @@ impl Config {
         }
         if let Some(v) = d.upstream_rewrite_origins {
             self.upstream.upstream_rewrite_origins = v;
+        }
+        if let Some(v) = d.upstream_ip_version {
+            self.upstream.upstream_ip_version = v;
         }
         if let Some(v) = d.connect_timeout_secs {
             self.upstream.connect_timeout_secs = v;
@@ -1707,6 +1760,9 @@ impl Config {
                     raw.upstream_auth_host_header.clone()
                 },
                 upstream_rewrite_origins: effective_rewrite_origins,
+                upstream_ip_version: raw
+                    .upstream_ip_version
+                    .unwrap_or(self.upstream.upstream_ip_version),
                 outbound_proxy: effective_outbound_proxy,
                 outbound_no_proxy: effective_outbound_no_proxy,
                 outbound_proxy_direct: false,
@@ -2549,7 +2605,11 @@ fn normalize_http_url_opt(opt: &mut Option<String>) {
     if let Some(val) = opt
         && !val.contains("://")
     {
-        *val = format!("https://{val}");
+        if val.parse::<Ipv6Addr>().is_ok() {
+            *val = format!("https://[{val}]");
+        } else {
+            *val = format!("https://{val}");
+        }
     }
 }
 
@@ -2635,6 +2695,9 @@ pub fn strip_host_port(host: &str) -> &str {
         if let Some(end) = host.find(']') {
             return &host[..=end];
         }
+        return host;
+    }
+    if host.parse::<Ipv6Addr>().is_ok() {
         return host;
     }
     host.split(':').next().unwrap_or(host)
