@@ -1,5 +1,6 @@
 use crate::config::{ProxyProfile, ProxyProtocol, origin_string};
-use crate::ppv2_client::Ppv2Client;
+use crate::ppv2_client::{MAX_METADATA_BODY_BYTES, Ppv2Client};
+use crate::ws::reqwest_url_for_sni;
 use ahash::AHashMap;
 use anyhow::{Context, Result, anyhow};
 use arc_swap::ArcSwapOption;
@@ -587,15 +588,20 @@ impl DiscoveryManager {
             &self.client
         };
 
+        let reqwest_url = reqwest_url_for_sni(
+            url,
+            host_override,
+            self.profile.upstream.outbound_proxy.is_some(),
+        );
         let mut req = http_client
-            .get(url.clone())
+            .get(reqwest_url)
             .timeout(Duration::from_secs(10))
             .header(reqwest::header::ACCEPT, "application/json");
         if let Some(host_ov) = host_override {
             req = req.header(reqwest::header::HOST, host_ov);
         }
 
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .with_context(|| format!("request to {url} failed"))?;
@@ -604,9 +610,25 @@ impl DiscoveryManager {
             anyhow::bail!("GET {url} returned HTTP {}", resp.status());
         }
 
-        resp.json::<Value>()
+        let mut buf = Vec::with_capacity(
+            resp.content_length()
+                .map(|n| (n as usize).min(MAX_METADATA_BODY_BYTES))
+                .unwrap_or(2048),
+        );
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .with_context(|| format!("invalid JSON from {url}"))
+            .with_context(|| format!("failed reading response body from {url}"))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_METADATA_BODY_BYTES {
+                anyhow::bail!(
+                    "metadata response from {url} exceeds {MAX_METADATA_BODY_BYTES}-byte safety cap"
+                );
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        serde_json::from_slice::<Value>(&buf).with_context(|| format!("invalid JSON from {url}"))
     }
 }
 

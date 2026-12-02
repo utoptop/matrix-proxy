@@ -3483,14 +3483,18 @@ async fn matrix_root_page_renders_unified_ui_while_web_root_and_host_override_wo
     );
     let body_bytes = r_get.into_body().collect().await.unwrap().to_bytes();
     let html = std::str::from_utf8(&body_bytes).unwrap();
-    assert!(html.contains("代理服务运行中"));
-    assert!(html.contains("Matrix Proxy Running"));
-    // Strict zero-leakage: must NOT disclose upstream server name, profile name, RTC, URLs, or JS.
-    assert!(!html.contains("example.org"));
-    assert!(!html.contains("mx-ui"));
-    assert!(!html.contains("rtc.example.org"));
+    let lower = html.to_ascii_lowercase();
+    assert!(html.contains("<svg"));
+    assert!(html.contains("@keyframes"));
+    // Strict zero-disclosure: no proxy/matrix/代理 wording, no upstream server name, profile, RTC, URLs, or JS.
+    assert!(!lower.contains("matrix"));
+    assert!(!lower.contains("proxy"));
+    assert!(!html.contains("代理"));
+    assert!(!lower.contains("example.org"));
+    assert!(!lower.contains("mx-ui"));
+    assert!(!lower.contains("rtc.example.org"));
     assert!(!html.contains(&mx_url));
-    assert!(!html.contains("<script"));
+    assert!(!lower.contains("<script"));
     assert_eq!(mx_root_hits.load(Ordering::SeqCst), 0);
 
     // 2. Matrix proxy `HEAD /` returns 200 OK with empty body and matching Content-Length.
@@ -3821,4 +3825,104 @@ async fn ipv6_upstream_supports_matrix_web_ppv2_and_sni_helpers() {
     let pp_v6_json: Value =
         serde_json::from_slice(&r_pp_v6.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(pp_v6_json["ppv2_client"], "2001:db8::99");
+}
+
+#[tokio::test]
+async fn web_listener_isolates_http_errors_and_reqwest_sni_url_helper_works() {
+    use matrix_proxy::ws::reqwest_url_for_sni;
+
+    // 1. Verify shared `reqwest_url_for_sni` helper used by both `proxy.rs` and `discovery.rs`.
+    let v6_https =
+        url::Url::parse("https://[2001:db8::1]:8443/_matrix/client/v1/auth_metadata").unwrap();
+    assert_eq!(
+        reqwest_url_for_sni(&v6_https, Some("origin.example.com"), false).as_str(),
+        "https://origin.example.com:8443/_matrix/client/v1/auth_metadata"
+    );
+    // Outbound proxy or plain HTTP keeps original literal IP URL untouched.
+    assert_eq!(
+        reqwest_url_for_sni(&v6_https, Some("origin.example.com"), true).as_str(),
+        v6_https.as_str()
+    );
+    let v6_http = url::Url::parse("http://[::1]:8080/test").unwrap();
+    assert_eq!(
+        reqwest_url_for_sni(&v6_http, Some("origin.example.com"), false).as_str(),
+        v6_http.as_str()
+    );
+
+    // 2. Pure-Web listener returns clean standard HTTP errors without Matrix JSON or Matrix CORS.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+        [server]
+        listen = "127.0.0.1:0"
+
+        [[web_proxies]]
+        name = "site-a"
+        hosts = ["a.example.com"]
+        upstream_url = "http://127.0.0.1:{dead_port}"
+
+        [[web_proxies]]
+        name = "site-b"
+        hosts = ["b.example.com"]
+        upstream_url = "http://127.0.0.1:{dead_port}"
+        "#
+    ))
+    .unwrap();
+    let app = build_single_listener_app(cfg).await;
+
+    // 2a. Unmatched Host on pure-Web listener must NOT mention Matrix or return Matrix JSON.
+    let r_421 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "unknown.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_421.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(
+        r_421.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert!(
+        r_421
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+    let b421 = r_421.into_body().collect().await.unwrap().to_bytes();
+    let t421 = std::str::from_utf8(&b421).unwrap().to_ascii_lowercase();
+    assert!(!t421.contains("matrix") && !t421.contains("m_not_found"));
+
+    // 2b. Dead upstream on Web profile returns clean plain-text 502 without Matrix JSON/CORS.
+    let r_502 = app
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "a.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_502.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        r_502.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert!(
+        r_502
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none()
+    );
+    let b502 = r_502.into_body().collect().await.unwrap().to_bytes();
+    let t502 = std::str::from_utf8(&b502).unwrap();
+    assert!(!t502.contains("M_UNKNOWN"));
 }

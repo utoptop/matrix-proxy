@@ -308,6 +308,38 @@ pub fn effective_tls_sni(connect_host: &str, host_override: Option<&str>) -> Str
     clean_connect.to_string()
 }
 
+/// Rewrites an HTTPS literal-IP URL (`https://[2001:db8::1]:8443/path`) to use its pinned DNS SNI
+/// host (`https://origin.example.com:8443/path`) for `reqwest` so TLS SNI and WebPKI certificate
+/// verification target the DNS name while `ScopedDnsResolver` connects directly to the literal IP.
+pub fn reqwest_url_for_sni(
+    target_url: &Url,
+    host_override: Option<&str>,
+    has_outbound_proxy: bool,
+) -> Url {
+    if has_outbound_proxy || !target_url.scheme().eq_ignore_ascii_case("https") {
+        return target_url.clone();
+    }
+    let Some(host_ov) = host_override else {
+        return target_url.clone();
+    };
+    let Some(raw_host) = target_url.host_str() else {
+        return target_url.clone();
+    };
+    if trim_ipv6_brackets(raw_host).parse::<IpAddr>().is_err() {
+        return target_url.clone();
+    }
+    let sni_host = trim_ipv6_brackets(strip_host_port(host_ov.trim()));
+    if sni_host.is_empty() || sni_host.parse::<IpAddr>().is_ok() {
+        return target_url.clone();
+    }
+    let mut rewritten = target_url.clone();
+    if rewritten.set_host(Some(sni_host)).is_ok() {
+        rewritten
+    } else {
+        target_url.clone()
+    }
+}
+
 pub fn fallback_dst_addr(host: &str, port: u16, src_hint: SocketAddr) -> SocketAddr {
     if let Ok(ip) = trim_ipv6_brackets(host).parse::<IpAddr>() {
         return SocketAddr::new(ip, port);

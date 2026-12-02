@@ -15,13 +15,13 @@ use crate::media_cache::{
     parse_matrix_media_route,
 };
 use crate::metrics::ProxyMetrics;
-use crate::ppv2_client::{Ppv2Client, maybe_gunzip};
+use crate::ppv2_client::{MAX_METADATA_BODY_BYTES, Ppv2Client, maybe_gunzip};
 use crate::rewrite::{PublicContext, RewriteEngine, build_upstream_target_url};
 use crate::root_page::build_matrix_root_response;
 use crate::router::{RouteTarget, VhostRouter, classify_request, extract_request_host};
 use crate::ws::{
     build_client_tls_config, build_client_tls_config_owned, is_websocket_upgrade, proxy_websocket,
-    trim_ipv6_brackets,
+    reqwest_url_for_sni, trim_ipv6_brackets,
 };
 use ahash::{AHashMap, AHashSet};
 use anyhow::{Context, Result};
@@ -654,38 +654,6 @@ fn collect_pinned_sni_hosts(profile: &ProxyProfile) -> Vec<(String, IpAddr)> {
     pins
 }
 
-/// Rewrites an HTTPS literal-IP URL (`https://[2001:db8::1]:8443/path`) to use its pinned DNS SNI
-/// host (`https://origin.example.com:8443/path`) for `reqwest` so TLS SNI and WebPKI certificate
-/// verification target the DNS name while `ScopedDnsResolver` connects directly to the literal IP.
-fn reqwest_url_for_sni(
-    target_url: &Url,
-    host_override: Option<&str>,
-    has_outbound_proxy: bool,
-) -> Url {
-    if has_outbound_proxy || !target_url.scheme().eq_ignore_ascii_case("https") {
-        return target_url.clone();
-    }
-    let Some(host_ov) = host_override else {
-        return target_url.clone();
-    };
-    let Some(raw_host) = target_url.host_str() else {
-        return target_url.clone();
-    };
-    if trim_ipv6_brackets(raw_host).parse::<IpAddr>().is_err() {
-        return target_url.clone();
-    }
-    let sni_host = trim_ipv6_brackets(strip_host_port(host_ov.trim()));
-    if sni_host.is_empty() || sni_host.parse::<IpAddr>().is_ok() {
-        return target_url.clone();
-    }
-    let mut rewritten = target_url.clone();
-    if rewritten.set_host(Some(sni_host)).is_ok() {
-        rewritten
-    } else {
-        target_url.clone()
-    }
-}
-
 fn build_http_client(
     server: &ServerConfig,
     profile: &ProxyProfile,
@@ -939,10 +907,18 @@ async fn handle_request(
             client_ip = %client.client_ip,
             "unmatched Host header on multi-profile listener"
         );
+        if state
+            .vhost
+            .instances()
+            .iter()
+            .all(|i| i.profile.mode.is_web())
+        {
+            return plain_error(StatusCode::MISDIRECTED_REQUEST, "Unknown host");
+        }
         return json_error(
             StatusCode::MISDIRECTED_REQUEST,
             "M_NOT_FOUND",
-            "No Matrix proxy profile matches the requested Host",
+            "No virtual host matches the requested Host",
         );
     };
 
@@ -1617,10 +1593,22 @@ async fn fetch_metadata_json(
         builder = builder.header(reqwest::header::HOST, host_ov);
     }
 
-    let resp = builder.send().await?;
+    let mut resp = builder.send().await?;
     let status = resp.status();
     let content_type = resp.headers().get(http::header::CONTENT_TYPE).cloned();
-    let bytes = resp.bytes().await?.to_vec();
+    let mut bytes = Vec::with_capacity(
+        resp.content_length()
+            .map(|n| (n as usize).min(MAX_METADATA_BODY_BYTES))
+            .unwrap_or(2048),
+    );
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_METADATA_BODY_BYTES {
+            anyhow::bail!(
+                "metadata response from {url} exceeds {MAX_METADATA_BODY_BYTES}-byte safety cap"
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+    }
     Ok((status, bytes, content_type))
 }
 
@@ -1687,9 +1675,9 @@ async fn forward_request(
                     .upstream_errors_total
                     .fetch_add(1, Ordering::Relaxed);
                 warn!(profile = %inst.profile.name, error = %format!("{err:#}"), "websocket proxy error");
-                json_error(
+                upstream_error_response(
+                    kind,
                     StatusCode::BAD_GATEWAY,
-                    "M_UNKNOWN",
                     "WebSocket upstream connection failed",
                 )
             }
@@ -1970,9 +1958,9 @@ async fn forward_request(
                         .upstream_errors_total
                         .fetch_add(1, Ordering::Relaxed);
                     warn!(profile = %inst.profile.name, target_url = %target_url, "PPv2 upstream request timed out");
-                    return json_error(
+                    return upstream_error_response(
+                        kind,
                         StatusCode::GATEWAY_TIMEOUT,
-                        "M_UNKNOWN",
                         "Upstream server timed out",
                     );
                 }
@@ -1989,9 +1977,9 @@ async fn forward_request(
                     .upstream_errors_total
                     .fetch_add(1, Ordering::Relaxed);
                 warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{err:#}"), "PPv2 upstream request failed");
-                return json_error(
+                return upstream_error_response(
+                    kind,
                     StatusCode::BAD_GATEWAY,
-                    "M_UNKNOWN",
                     "Failed to connect to upstream server",
                 );
             }
@@ -2058,16 +2046,16 @@ async fn forward_request(
                 .fetch_add(1, Ordering::Relaxed);
             if err.is_timeout() {
                 warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{err:#}"), "upstream request timed out");
-                return json_error(
+                return upstream_error_response(
+                    kind,
                     StatusCode::GATEWAY_TIMEOUT,
-                    "M_UNKNOWN",
                     "Upstream server timed out",
                 );
             }
             warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{err:#}"), "upstream request failed");
-            return json_error(
+            return upstream_error_response(
+                kind,
                 StatusCode::BAD_GATEWAY,
-                "M_UNKNOWN",
                 "Failed to connect to upstream server",
             );
         }
@@ -2754,20 +2742,31 @@ async fn finish_hyper_response(
     );
 
     if do_body_rewrite {
+        let orig_content_encoding = resp_headers.get(http::header::CONTENT_ENCODING).cloned();
         match read_bounded_incoming(resp_body, max_bytes).await {
             Ok(BoundedBody::Buffered(bytes)) => {
                 let out =
                     apply_buffered_body_rewrite(rewrite_mode, rewriter, &content_encoding, bytes);
-                out_builder.body(Body::from(out)).unwrap_or_else(|_| {
-                    json_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "response error")
+                out_builder
+                    .header(http::header::CONTENT_LENGTH, out.len().to_string())
+                    .body(Body::from(out))
+                    .unwrap_or_else(|_| {
+                        upstream_error_response(kind, StatusCode::BAD_GATEWAY, "response error")
+                    })
+            }
+            Ok(BoundedBody::Overflowed(body)) => {
+                let out_builder = if let Some(ce) = orig_content_encoding {
+                    out_builder.header(http::header::CONTENT_ENCODING, ce)
+                } else {
+                    out_builder
+                };
+                out_builder.body(body).unwrap_or_else(|_| {
+                    upstream_error_response(kind, StatusCode::BAD_GATEWAY, "response error")
                 })
             }
-            Ok(BoundedBody::Overflowed(body)) => out_builder.body(body).unwrap_or_else(|_| {
-                json_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "response error")
-            }),
             Err(err) => {
                 warn!(error = %err, "error reading PPv2 response body");
-                json_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "Upstream read error")
+                upstream_error_response(kind, StatusCode::BAD_GATEWAY, "Upstream read error")
             }
         }
     } else {
@@ -2830,7 +2829,15 @@ async fn finish_reqwest_response(
 ) -> Response<Body> {
     let status = upstream_resp.status();
     // Borrow upstream headers directly without cloning HeaderMap!
-    let (rewrite_mode, content_encoding, max_bytes, do_body_rewrite, stream_hook, out_builder) = {
+    let (
+        rewrite_mode,
+        content_encoding,
+        orig_content_encoding,
+        max_bytes,
+        do_body_rewrite,
+        stream_hook,
+        out_builder,
+    ) = {
         let resp_headers = upstream_resp.headers();
         let (rewrite_mode, content_encoding, max_bytes) = check_body_rewrite(
             kind,
@@ -2841,6 +2848,11 @@ async fn finish_reqwest_response(
             server_cfg.max_rewrite_body_bytes,
         );
         let do_body_rewrite = rewrite_mode != BodyRewriteMode::None;
+        let orig_content_encoding = if do_body_rewrite {
+            resp_headers.get(http::header::CONTENT_ENCODING).cloned()
+        } else {
+            None
+        };
 
         let (immutable_media, cache_header, stream_hook) =
             prepare_media_and_preload_hook(kind, status, resp_headers, do_body_rewrite, media_ctx);
@@ -2859,6 +2871,7 @@ async fn finish_reqwest_response(
         (
             rewrite_mode,
             content_encoding,
+            orig_content_encoding,
             max_bytes,
             do_body_rewrite,
             stream_hook,
@@ -2877,16 +2890,28 @@ async fn finish_reqwest_response(
                     ""
                 };
                 let out = apply_buffered_body_rewrite(rewrite_mode, rewriter, effective_enc, bytes);
-                out_builder.body(Body::from(out)).unwrap_or_else(|_| {
-                    json_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "response error")
+                out_builder
+                    .header(http::header::CONTENT_LENGTH, out.len().to_string())
+                    .body(Body::from(out))
+                    .unwrap_or_else(|_| {
+                        upstream_error_response(kind, StatusCode::BAD_GATEWAY, "response error")
+                    })
+            }
+            Ok(BoundedBody::Overflowed(body)) => {
+                let out_builder = if rewrite_mode == BodyRewriteMode::MatrixUiaJson
+                    && let Some(ce) = orig_content_encoding
+                {
+                    out_builder.header(http::header::CONTENT_ENCODING, ce)
+                } else {
+                    out_builder
+                };
+                out_builder.body(body).unwrap_or_else(|_| {
+                    upstream_error_response(kind, StatusCode::BAD_GATEWAY, "response error")
                 })
             }
-            Ok(BoundedBody::Overflowed(body)) => out_builder.body(body).unwrap_or_else(|_| {
-                json_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "response error")
-            }),
             Err(err) => {
                 warn!(error = %err, "error reading upstream response body");
-                json_error(StatusCode::BAD_GATEWAY, "M_UNKNOWN", "Upstream read error")
+                upstream_error_response(kind, StatusCode::BAD_GATEWAY, "Upstream read error")
             }
         }
     } else {
@@ -2970,6 +2995,7 @@ fn check_body_rewrite(
 
     if should_maybe_rewrite_body
         && is_rewritable_auth_content_type(&content_type)
+        && is_decodable_encoding(&content_encoding)
         && content_len.map(|n| n <= max_auth_bytes).unwrap_or(true)
     {
         return (BodyRewriteMode::AuthText, content_encoding, max_auth_bytes);
@@ -3321,4 +3347,21 @@ fn json_error(status: StatusCode, errcode: &str, message: &str) -> Response<Body
         }),
         true,
     )
+}
+
+fn plain_error(status: StatusCode, message: &str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from(message.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn upstream_error_response(kind: ForwardKind, status: StatusCode, message: &str) -> Response<Body> {
+    if kind == ForwardKind::Web {
+        plain_error(status, message)
+    } else {
+        json_error(status, "M_UNKNOWN", message)
+    }
 }

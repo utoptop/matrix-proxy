@@ -10,7 +10,12 @@ use ahash::AHashMap;
 use anyhow::{Context, Result, anyhow};
 use axum::body::Body;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Limited};
+
+/// Strict upper bound (1 MiB) for buffered discovery / OIDC metadata responses.
+pub const MAX_METADATA_BODY_BYTES: usize = 1024 * 1024;
+/// Strict upper bound (8 MiB) for decompressed buffered bodies (prevents gzip/deflate bombs).
+pub const MAX_DECOMPRESS_BYTES: usize = 8 * 1024 * 1024;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use parking_lot::Mutex;
@@ -361,12 +366,14 @@ impl Ppv2Client {
             .unwrap_or_default()
             .to_ascii_lowercase();
 
-        let raw_bytes = tokio::time::timeout(timeout, resp.into_body().collect())
+        let limited = Limited::new(resp.into_body(), MAX_METADATA_BODY_BYTES);
+        let raw_bytes = tokio::time::timeout(timeout, limited.collect())
             .await
-            .with_context(|| format!("timed out reading body from {url}"))??
+            .with_context(|| format!("timed out reading body from {url}"))?
+            .map_err(|err| anyhow!("failed reading bounded metadata body from {url}: {err}"))?
             .to_bytes();
 
-        let decoded = maybe_gunzip(&content_encoding, &raw_bytes)?;
+        let decoded = maybe_gunzip_bounded(&content_encoding, &raw_bytes, MAX_METADATA_BODY_BYTES)?;
         Ok((status, decoded, content_type))
     }
 
@@ -728,22 +735,41 @@ pub fn configure_tcp_socket(stream: &TcpStream, nodelay: bool, keepalive: Durati
 }
 
 pub fn maybe_gunzip(content_encoding: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    maybe_gunzip_bounded(content_encoding, bytes, MAX_DECOMPRESS_BYTES)
+}
+
+/// Decompresses gzip/deflate payloads with a strict output cap (`max_bytes`) to block zip-bomb OOMs.
+pub fn maybe_gunzip_bounded(
+    content_encoding: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     use std::io::Read;
+    let limit = (max_bytes as u64).saturating_add(1);
     if content_encoding.contains("gzip") {
-        let mut decoder = flate2::read::GzDecoder::new(bytes);
-        let mut out = Vec::new();
+        let mut decoder = flate2::read::GzDecoder::new(bytes).take(limit);
+        let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
         decoder
             .read_to_end(&mut out)
             .context("failed to gunzip upstream response")?;
+        if out.len() > max_bytes {
+            anyhow::bail!("decompressed gzip body exceeds {max_bytes}-byte safety cap");
+        }
         Ok(out)
     } else if content_encoding.contains("deflate") {
-        let mut decoder = flate2::read::ZlibDecoder::new(bytes);
-        let mut out = Vec::new();
+        let mut decoder = flate2::read::ZlibDecoder::new(bytes).take(limit);
+        let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
         decoder
             .read_to_end(&mut out)
             .context("failed to inflate upstream response")?;
+        if out.len() > max_bytes {
+            anyhow::bail!("decompressed deflate body exceeds {max_bytes}-byte safety cap");
+        }
         Ok(out)
     } else {
+        if bytes.len() > max_bytes {
+            anyhow::bail!("response body exceeds {max_bytes}-byte safety cap");
+        }
         Ok(bytes.to_vec())
     }
 }
@@ -752,5 +778,28 @@ fn path_and_query(url: &Url) -> String {
     match url.query() {
         Some(q) => format!("{}?{q}", url.path()),
         None => url.path().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn maybe_gunzip_bounded_blocks_decompression_bombs() {
+        let payload = vec![b'A'; 64 * 1024];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&payload).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() < 512);
+
+        let ok = maybe_gunzip_bounded("gzip", &compressed, 64 * 1024).unwrap();
+        assert_eq!(ok.len(), 64 * 1024);
+
+        let err = maybe_gunzip_bounded("gzip", &compressed, 4096).unwrap_err();
+        assert!(err.to_string().contains("safety cap"));
     }
 }

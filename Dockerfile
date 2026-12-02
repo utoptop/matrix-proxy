@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="matrix-proxy" \
       org.opencontainers.image.description="Ultra-low-memory high-performance multi-tenant Rust reverse proxy for Matrix (Client-Server & MAS/OIDC) and generic HTTPS web services with H2/TLS 1.3 resumption, WebSocket/SSE streaming, async DNS, zero-downtime hot reload, and standard PROXY Protocol v1/v2" \
-      org.opencontainers.image.version="2.3.0" \
+      org.opencontainers.image.version="2.4.0" \
       org.opencontainers.image.source="https://github.com/utoptop/matrix-proxy" \
       org.opencontainers.image.licenses="MIT"
 
