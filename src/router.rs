@@ -2,7 +2,7 @@ use crate::client_ip::ClientInfo;
 use crate::config::{AuthRouteMode, ProxyProfile, strip_host_port};
 use crate::rewrite::{PublicContext, is_safe_host_header, path_has_prefix, strip_path_prefix};
 use ahash::AHashMap;
-use http::HeaderMap;
+use http::{HeaderMap, Method};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub enum RouteTarget {
     ProxyHealth,
     ProxyInfo,
+    MatrixRootPage,
     WellKnownMatrixClient,
     AuthMetadata {
         requested_path: String,
@@ -153,6 +154,7 @@ pub fn classify_request(
     public: &PublicContext,
     client: &ClientInfo,
     headers: &HeaderMap,
+    method: &Method,
     path: &str,
     query: Option<&str>,
 ) -> RouteTarget {
@@ -169,7 +171,7 @@ pub fn classify_request(
     }
 
     // Generic HTTPS/HTTP web reverse-proxy fast path: forward ALL application paths (including
-    // `/.well-known/*`, APIs, WebSockets, SSE) straight to the upstream origin with zero Matrix logic.
+    // `/`, `/.well-known/*`, APIs, WebSockets, SSE) straight to the upstream origin with zero Matrix logic.
     if profile.mode.is_web() {
         return RouteTarget::Web {
             upstream_path_and_query: pq,
@@ -187,6 +189,16 @@ pub fn classify_request(
             upstream_path_and_query: pq,
             stripped_prefix: false,
         };
+    }
+
+    // Unified Matrix proxy status Web UI at exact `/` (GET/HEAD with no query parameters).
+    // Never triggered for `[[web]]` / `[[web_proxies]]` profiles or auth-host requests.
+    if profile.routing.matrix_root_page
+        && path == "/"
+        && query.is_none()
+        && matches!(method, &Method::GET | &Method::HEAD)
+    {
+        return RouteTarget::MatrixRootPage;
     }
 
     if path == "/.well-known/matrix/client" {

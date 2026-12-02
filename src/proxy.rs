@@ -16,6 +16,7 @@ use crate::media_cache::{
 use crate::metrics::ProxyMetrics;
 use crate::ppv2_client::{Ppv2Client, maybe_gunzip};
 use crate::rewrite::{PublicContext, RewriteEngine, build_upstream_target_url};
+use crate::root_page::build_matrix_root_response;
 use crate::router::{RouteTarget, VhostRouter, classify_request, extract_request_host};
 use crate::ws::{
     build_client_tls_config, build_client_tls_config_owned, is_websocket_upgrade, proxy_websocket,
@@ -828,6 +829,47 @@ async fn handle_request(
         );
     };
 
+    let public = inst.resolve_public_context(&client, req.headers());
+    let target = classify_request(
+        &inst.profile,
+        &public,
+        &client,
+        req.headers(),
+        &method,
+        req.uri().path(),
+        req.uri().query(),
+    );
+
+    debug!(
+        profile = %inst.profile.name,
+        client_ip = %client.client_ip,
+        method = %method,
+        path = %req.uri().path(),
+        target = ?target,
+        "routing request"
+    );
+
+    // Local zero-upstream fast paths: never fail even if upstream discovery is temporarily unreachable.
+    match &target {
+        RouteTarget::ProxyHealth => {
+            return json_response(
+                StatusCode::OK,
+                &json!({
+                    "status": "ok",
+                    "service": "matrix-proxy",
+                    "profile": inst.profile.name,
+                    "mode": inst.profile.mode,
+                    "version": env!("CARGO_PKG_VERSION"),
+                }),
+                false,
+            );
+        }
+        RouteTarget::MatrixRootPage => {
+            return build_matrix_root_response(&inst.profile, &public, &method);
+        }
+        _ => {}
+    }
+
     let upstreams = match inst.resolve_upstreams().await {
         Ok(u) => u,
         Err(err) => {
@@ -847,37 +889,8 @@ async fn handle_request(
         }
     };
 
-    let public = inst.resolve_public_context(&client, req.headers());
-    let target = classify_request(
-        &inst.profile,
-        &public,
-        &client,
-        req.headers(),
-        req.uri().path(),
-        req.uri().query(),
-    );
-
-    debug!(
-        profile = %inst.profile.name,
-        client_ip = %client.client_ip,
-        method = %method,
-        path = %req.uri().path(),
-        target = ?target,
-        "routing request"
-    );
-
     match target {
-        RouteTarget::ProxyHealth => json_response(
-            StatusCode::OK,
-            &json!({
-                "status": "ok",
-                "service": "matrix-proxy",
-                "profile": inst.profile.name,
-                "mode": inst.profile.mode,
-                "version": env!("CARGO_PKG_VERSION"),
-            }),
-            false,
-        ),
+        RouteTarget::ProxyHealth | RouteTarget::MatrixRootPage => unreachable!(),
 
         RouteTarget::ProxyInfo => {
             if let Some(denied) = check_info_access(&state, &client) {
@@ -1072,6 +1085,7 @@ fn handle_listener_summary_info(
                     "matrix_proxy_public_url": inst.profile.matrix_proxy_public_url.as_ref().map(normalized_base_url),
                     "outbound_proxy": inst.profile.upstream.outbound_proxy.as_deref().map(redact_proxy_url),
                     "auth_proxy_mode": inst.profile.discovery.auth_proxy_mode,
+                    "matrix_root_page": inst.profile.routing.matrix_root_page,
                     "matrix_rtc": inst.profile.matrix_rtc.info_json(),
                     "media_cache": inst.profile.media.cache_enabled,
                     "media_preload": inst.profile.media.preload_enabled,
@@ -1770,6 +1784,9 @@ async fn forward_request(
                 HeaderName::from_bytes(k.as_bytes()),
                 HeaderValue::from_str(v),
             ) {
+                if name == http::header::HOST {
+                    continue;
+                }
                 out_headers.insert(name, val);
             }
         }

@@ -130,6 +130,10 @@ auth_proxy_mode = "full"
 matrix_rtc_url = ""
 auth_prefix = "/_auth"
 proxy_prefix = "/_proxy"
+# Serve the unified built-in "Matrix Proxy Running" Web UI page on exact `GET /` / `HEAD /`
+# for Matrix `[[proxies]]` profiles (strictly ignored for `[[web]]` / `[[web_proxies]]` profiles,
+# whose root `/` is always forwarded transparently to the upstream origin).
+matrix_root_page = true
 rewrite_issuer = true
 rewrite_auth_body = true
 merge_upstream_well_known = true

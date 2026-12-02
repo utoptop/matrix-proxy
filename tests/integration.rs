@@ -3360,3 +3360,264 @@ async fn generic_web_proxy_coexists_with_matrix_and_forwards_cleanly() {
     assert_eq!(runtime_example.listeners[0].profiles.len(), 1);
     assert!(runtime_example.listeners[0].profiles[0].mode.is_web());
 }
+
+#[tokio::test]
+async fn matrix_root_page_renders_unified_ui_while_web_root_and_host_override_work_cleanly() {
+    use axum::routing::any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mx_root_hits = Arc::new(AtomicUsize::new(0));
+    let mx_root_hits_c = Arc::clone(&mx_root_hits);
+    let mock_mx = Router::new()
+        .route(
+            "/",
+            any(move |method: Method, uri: axum::http::Uri| {
+                let c = Arc::clone(&mx_root_hits_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    format!("UPSTREAM-MX-ROOT:{method}:{uri}")
+                }
+            }),
+        )
+        .route(
+            "/_matrix/client/versions",
+            get(|| async { r#"{"versions":["v1.12"]}"# }),
+        );
+    let mx_url = spawn_mock_router(mock_mx).await;
+
+    let web_root_hits = Arc::new(AtomicUsize::new(0));
+    let web_root_hits_c = Arc::clone(&web_root_hits);
+    let mock_web = Router::new()
+        .route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let c = Arc::clone(&web_root_hits_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let host_count = headers.get_all(header::HOST).iter().count();
+                    let host_val = headers
+                        .get(header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    format!("UPSTREAM-WEB-ROOT:hosts={host_count}:host={host_val}")
+                }
+            }),
+        )
+        .route(
+            "/redir",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, "http://canonical.origin.test/dashboard")
+                    .header(
+                        header::SET_COOKIE,
+                        "session=xyz; Domain=canonical.origin.test; Path=/",
+                    )
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        );
+    let web_url = spawn_mock_router(mock_web).await;
+
+    let toml_cfg = format!(
+        r#"
+        [server]
+        listen = "127.0.0.1:0"
+        trust_forwarded_headers = true
+
+        [defaults]
+        matrix_root_page = true
+
+        [[proxies]]
+        name = "mx-ui"
+        matrix_proxy_public_url = "https://mx.example.com"
+        upstream_matrix_server_url = "{mx_url}"
+        upstream_matrix_auth_url = "{mx_url}"
+        upstream_matrix_server_name = "example.org"
+        matrix_rtc_url = "https://rtc.example.org"
+
+        [[proxies]]
+        name = "mx-passthrough"
+        matrix_proxy_public_url = "https://raw.example.com"
+        upstream_matrix_server_url = "{mx_url}"
+        upstream_matrix_auth_url = "{mx_url}"
+        matrix_root_page = false
+
+        [[web_proxies]]
+        name = "site-web"
+        hosts = ["web.example.com"]
+        upstream_url = "{web_url}"
+        preserve_host = false
+        rewrite_redirects = true
+        rewrite_cookies = true
+        [web_proxies.upstream_headers]
+        Host = "canonical.origin.test"
+        "#
+    );
+
+    let cfg = Config::from_toml_str(&toml_cfg).unwrap();
+    let app = build_single_listener_app(cfg).await;
+
+    // 1. Matrix proxy `GET /` serves unified built-in Web UI with zero upstream hit & zero origin leak.
+    let r_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header(header::HOST, "mx.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_get.status(), StatusCode::OK);
+    assert_eq!(
+        r_get.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(r_get.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        r_get.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    let body_bytes = r_get.into_body().collect().await.unwrap().to_bytes();
+    let html = std::str::from_utf8(&body_bytes).unwrap();
+    assert!(html.contains("https://mx.example.com"));
+    assert!(html.contains("@user:example.org"));
+    assert!(html.contains("mx-ui"));
+    assert!(html.contains("代理运行中"));
+    assert!(!html.contains(&mx_url));
+    assert_eq!(mx_root_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Matrix proxy `HEAD /` returns 200 OK with empty body and matching Content-Length.
+    let r_head = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/")
+                .header(header::HOST, "mx.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_head.status(), StatusCode::OK);
+    assert_eq!(
+        r_head.headers().get(header::CONTENT_LENGTH).unwrap(),
+        &body_bytes.len().to_string()
+    );
+    assert!(
+        r_head
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    assert_eq!(mx_root_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Matrix proxy `GET /?code=abc` and `POST /` are NOT intercepted (preserve callbacks).
+    let r_query = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/?code=abc")
+                .header(header::HOST, "mx.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_query.status(), StatusCode::OK);
+    let q_body = r_query.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(q_body.as_ref(), b"UPSTREAM-MX-ROOT:GET:/?code=abc");
+
+    let r_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .header(header::HOST, "mx.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_post.status(), StatusCode::OK);
+    let p_body = r_post.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(p_body.as_ref(), b"UPSTREAM-MX-ROOT:POST:/");
+
+    // 4. Matrix profile with `matrix_root_page = false` forwards `GET /` to upstream.
+    let r_raw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header(header::HOST, "raw.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_raw.status(), StatusCode::OK);
+    let raw_body = r_raw.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(raw_body.as_ref(), b"UPSTREAM-MX-ROOT:GET:/");
+
+    // 5. Generic `[[web_proxies]]` root `/` is NEVER modified even when `[defaults] matrix_root_page = true`,
+    //    AND `[web_proxies.upstream_headers] Host = "canonical.origin.test"` sends a single authoritative Host.
+    let r_web = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/")
+                .header(header::HOST, "web.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_web.status(), StatusCode::OK);
+    let web_body = r_web.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        web_body.as_ref(),
+        b"UPSTREAM-WEB-ROOT:hosts=1:host=canonical.origin.test"
+    );
+    assert_eq!(web_root_hits.load(Ordering::SeqCst), 1);
+
+    // 6. Redirects/cookies referencing the promoted Host origin (without upstream custom port) are rewritten cleanly.
+    let r_redir = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/redir")
+                .header(header::HOST, "web.example.com")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_redir.status(), StatusCode::FOUND);
+    assert_eq!(
+        r_redir.headers().get(header::LOCATION).unwrap(),
+        "https://web.example.com/dashboard"
+    );
+    let redir_cookie = r_redir
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        redir_cookie.contains("session=xyz") && !redir_cookie.contains("canonical.origin.test"),
+        "expected rewritten host-only cookie, got: {redir_cookie}"
+    );
+}

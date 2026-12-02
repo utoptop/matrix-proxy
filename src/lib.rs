@@ -7,5 +7,6 @@ pub mod metrics;
 pub mod ppv2_client;
 pub mod proxy;
 pub mod rewrite;
+pub mod root_page;
 pub mod router;
 pub mod ws;

@@ -440,6 +440,10 @@ pub struct ProxyDefaultsConfig {
     pub proxy_prefix: Option<String>,
     pub matrix_extra_prefixes: Option<Vec<String>>,
     pub auth_matrix_prefixes: Option<Vec<String>>,
+    /// Serve the unified "Matrix Proxy Running" Web UI on `GET /` / `HEAD /` for Matrix proxies
+    /// (default `true`; strictly ignored for `[[web]]` / `[[web_proxies]]` profiles).
+    #[serde(alias = "root_page", alias = "status_page")]
+    pub matrix_root_page: Option<bool>,
 
     pub auth_proxy_mode: Option<AuthProxyMode>,
     /// Delegated MatrixRTC (`mrtc` / LiveKit JWT) service URL written directly to `/.well-known/matrix/client`
@@ -662,6 +666,10 @@ pub struct RoutingConfig {
     pub proxy_prefix: String,
     pub matrix_extra_prefixes: Vec<String>,
     pub auth_matrix_prefixes: Vec<String>,
+    /// Serve the unified "Matrix Proxy Running" Web UI on exact `GET /` / `HEAD /` for Matrix profiles
+    /// (always `false` for `ProxyMode::Web` profiles).
+    #[serde(alias = "root_page", alias = "status_page")]
+    pub matrix_root_page: bool,
 }
 
 impl Default for RoutingConfig {
@@ -672,6 +680,7 @@ impl Default for RoutingConfig {
             proxy_prefix: "/_proxy".to_string(),
             matrix_extra_prefixes: Vec::new(),
             auth_matrix_prefixes: Vec::new(),
+            matrix_root_page: true,
         }
     }
 }
@@ -817,6 +826,10 @@ pub struct ProxyProfileInput {
     pub proxy_prefix: Option<String>,
     pub matrix_extra_prefixes: Option<Vec<String>>,
     pub auth_matrix_prefixes: Option<Vec<String>>,
+    /// Serve the unified "Matrix Proxy Running" Web UI on `GET /` / `HEAD /` for Matrix proxies
+    /// (default `true`; strictly ignored for `[[web]]` / `[[web_proxies]]` profiles).
+    #[serde(alias = "root_page", alias = "status_page")]
+    pub matrix_root_page: Option<bool>,
 
     pub auth_proxy_mode: Option<AuthProxyMode>,
     /// Optional per-node MatrixRTC (`mrtc` / LiveKit JWT) delegation URL written directly into `/.well-known/matrix/client`
@@ -1091,6 +1104,9 @@ impl Config {
         }
         if let Some(v) = d.auth_matrix_prefixes {
             self.routing.auth_matrix_prefixes = v;
+        }
+        if let Some(v) = d.matrix_root_page {
+            self.routing.matrix_root_page = v;
         }
         if let Some(v) = d.auth_proxy_mode {
             self.discovery.auth_proxy_mode = v;
@@ -1638,6 +1654,39 @@ impl Config {
                 host_header = None;
             }
 
+            let mut web_upstream_headers = validate_custom_headers(
+                &format!("{section_label}[{name}].upstream_headers"),
+                raw.upstream_headers.as_ref(),
+            )?;
+            let web_response_headers = validate_custom_headers(
+                &format!("{section_label}[{name}].response_headers"),
+                raw.response_headers.as_ref(),
+            )?;
+            if mode.is_web() {
+                // Promote `[web.upstream_headers] Host = "..."` into the authoritative
+                // `upstream_host_header` override so HTTP/2, PROXY Protocol v2, WebSockets,
+                // and redirect/cookie rewriting all see a single canonical Host without duplicates.
+                let mut promoted_host: Option<String> = None;
+                web_upstream_headers.retain(|(k, v)| {
+                    if k.eq_ignore_ascii_case("host") {
+                        promoted_host = Some(v.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if let Some(h) = promoted_host
+                    && !preserve_host
+                    && host_header.as_deref().is_none_or(|s| s.trim().is_empty())
+                {
+                    if h.trim().eq_ignore_ascii_case("preserve") {
+                        preserve_host = true;
+                    } else {
+                        host_header = Some(h);
+                    }
+                }
+            }
+
             let mut upstream = UpstreamConfig {
                 upstream_matrix_server_url: raw_primary_upstream,
                 upstream_matrix_auth_url: if mode.is_web() {
@@ -1709,6 +1758,12 @@ impl Config {
                     .iter()
                     .filter_map(|p| clean_path_prefix(p))
                     .collect(),
+                matrix_root_page: if mode.is_web() {
+                    false
+                } else {
+                    raw.matrix_root_page
+                        .unwrap_or(self.routing.matrix_root_page)
+                },
             };
 
             let mut id_url = raw
@@ -1801,14 +1856,8 @@ impl Config {
                 rewrite_redirects: raw.rewrite_redirects.unwrap_or(true),
                 rewrite_cookies: raw.rewrite_cookies.unwrap_or(true),
                 preserve_host,
-                upstream_headers: validate_custom_headers(
-                    &format!("{section_label}[{name}].upstream_headers"),
-                    raw.upstream_headers.as_ref(),
-                )?,
-                response_headers: validate_custom_headers(
-                    &format!("{section_label}[{name}].response_headers"),
-                    raw.response_headers.as_ref(),
-                )?,
+                upstream_headers: web_upstream_headers,
+                response_headers: web_response_headers,
             };
 
             let route_hosts = collect_profile_route_hosts(
@@ -2149,7 +2198,7 @@ fn validate_upstream(
         );
     }
 
-    let _ = parse_http_url_opt(
+    let parsed_primary_url = parse_http_url_opt(
         &format!("{prefix}.upstream_matrix_server_url"),
         &upstream.upstream_matrix_server_url,
     )?;
@@ -2157,6 +2206,17 @@ fn validate_upstream(
         &format!("{prefix}.upstream_matrix_auth_url"),
         &upstream.upstream_matrix_auth_url,
     )?;
+
+    if let Some(host_ov) = upstream.upstream_matrix_host_header.as_deref()
+        && !crate::rewrite::is_safe_host_header(host_ov)
+    {
+        bail!("{prefix}: invalid upstream host header '{host_ov}'");
+    }
+    if let Some(host_ov) = upstream.upstream_auth_host_header.as_deref()
+        && !crate::rewrite::is_safe_host_header(host_ov)
+    {
+        bail!("{prefix}: invalid upstream auth host header '{host_ov}'");
+    }
 
     if let Some(proxy) = upstream.outbound_proxy.clone() {
         validate_outbound_proxy_value(&format!("{prefix}.outbound_proxy"), &proxy)?;
@@ -2175,6 +2235,20 @@ fn validate_upstream(
             if !rewrite_origins.contains(&origin) {
                 rewrite_origins.push(origin);
             }
+        }
+    }
+
+    // When an upstream listens on a custom port (e.g. `https://origin.example.com:8443`) while
+    // receiving a canonical Host header (`origin.example.com`), upstream redirects/cookies often
+    // reference `https://origin.example.com/...` without `:8443`. Register that origin automatically.
+    if let (Some(primary_url), Some(host_ov)) = (
+        parsed_primary_url.as_ref(),
+        upstream.upstream_matrix_host_header.as_deref(),
+    ) && let Ok(host_url) = Url::parse(&format!("{}://{}", primary_url.scheme(), host_ov.trim()))
+    {
+        let origin = origin_string(&host_url);
+        if !rewrite_origins.contains(&origin) {
+            rewrite_origins.push(origin);
         }
     }
 

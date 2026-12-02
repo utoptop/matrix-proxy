@@ -136,6 +136,9 @@ pub async fn proxy_websocket(
                 HeaderName::from_bytes(k.as_bytes()),
                 HeaderValue::from_str(v),
             ) {
+                if name == http::header::HOST {
+                    continue;
+                }
                 out_headers.insert(name, val);
             }
         }
