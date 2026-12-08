@@ -612,7 +612,9 @@ impl Default for ServerConfig {
             rate_limit_burst: 200,
             header_read_timeout_secs: 15,
             pool_max_idle_per_host: 16,
-            pool_idle_timeout_secs: 90,
+            // Strictly below common 60s HAProxy/Nginx/Cloudflare idle keep-alive so the proxy
+            // always closes idle upstream connections cleanly first (eliminating half-closed races).
+            pool_idle_timeout_secs: 50,
             tcp_keepalive_secs: 30,
             tcp_nodelay: true,
             proxy_protocol_pool_max_entries: 512,

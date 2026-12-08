@@ -3926,3 +3926,315 @@ async fn web_listener_isolates_http_errors_and_reqwest_sni_url_helper_works() {
     let t502 = std::str::from_utf8(&b502).unwrap();
     assert!(!t502.contains("M_UNKNOWN"));
 }
+
+#[tokio::test]
+async fn stale_connection_transparently_replays_sliding_sync_post_and_skips_write_post() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_flaky_http1_upstream(
+        expect_ppv2: bool,
+    ) -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<tokio::sync::Mutex<Option<String>>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sync_attempts = Arc::new(AtomicUsize::new(0));
+        let write_attempts = Arc::new(AtomicUsize::new(0));
+        let last_sync_body = Arc::new(tokio::sync::Mutex::new(None));
+
+        let sync_c = Arc::clone(&sync_attempts);
+        let write_c = Arc::clone(&write_attempts);
+        let body_c = Arc::clone(&last_sync_body);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let sync_c = Arc::clone(&sync_c);
+                let write_c = Arc::clone(&write_c);
+                let body_c = Arc::clone(&body_c);
+                tokio::spawn(async move {
+                    if expect_ppv2 {
+                        let mut hdr = [0u8; 16];
+                        if stream.read_exact(&mut hdr).await.is_err() {
+                            return;
+                        }
+                        assert_eq!(&hdr[..12], b"\r\n\r\n\0\r\nQUIT\n");
+                        let payload_len = u16::from_be_bytes([hdr[14], hdr[15]]) as usize;
+                        let mut payload = vec![0u8; payload_len];
+                        if stream.read_exact(&mut payload).await.is_err() {
+                            return;
+                        }
+                    }
+
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        // Read until full HTTP/1.1 header block is present.
+                        let header_end = loop {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+
+                        let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let first_line = header_str.lines().next().unwrap_or_default().to_string();
+                        let content_len: usize = header_str
+                            .lines()
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+
+                        while buf.len() < header_end + content_len {
+                            match stream.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+
+                        let req_body =
+                            String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                                .to_string();
+                        buf.drain(..header_end + content_len);
+
+                        if first_line.starts_with("GET /_matrix/client/versions ") {
+                            let resp_body = r#"{"versions":["v1.11"]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            if stream.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        } else if first_line.starts_with(
+                            "POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync",
+                        ) {
+                            let attempt = sync_c.fetch_add(1, Ordering::SeqCst) + 1;
+                            if attempt == 1 {
+                                // Simulate stale pooled keep-alive socket closing mid-flight.
+                                return;
+                            }
+                            *body_c.lock().await = Some(req_body);
+                            let resp_body = r#"{"pos":"2","lists":{}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                resp_body.len(),
+                                resp_body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else if first_line.starts_with(
+                            "POST /_matrix/client/v3/rooms/!abc:example.com/send/m.room.message/txn1",
+                        ) {
+                            write_c.fetch_add(1, Ordering::SeqCst);
+                            // Drop connection on non-idempotent write POST: proxy MUST NOT retry!
+                            return;
+                        } else {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, sync_attempts, write_attempts, last_sync_body)
+    }
+
+    let (direct_addr, direct_sync, direct_write, direct_body) =
+        spawn_flaky_http1_upstream(false).await;
+    let (ppv2_addr, ppv2_sync, ppv2_write, ppv2_body) = spawn_flaky_http1_upstream(true).await;
+    let (web_addr, web_sync, _web_write, _web_body) = spawn_flaky_http1_upstream(false).await;
+
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+        [server]
+        listen = "127.0.0.1:0"
+        expose_info = "always"
+
+        [[proxies]]
+        name = "direct-sync"
+        public_url = "https://direct-sync.example.com"
+        upstream_matrix_server_url = "http://{direct_addr}"
+        upstream_proxy_protocol = "off"
+
+        [[proxies]]
+        name = "ppv2-sync"
+        public_url = "https://ppv2-sync.example.com"
+        upstream_matrix_server_url = "http://{ppv2_addr}"
+        upstream_proxy_protocol = "v2"
+
+        [[web_proxies]]
+        name = "web-no-replay"
+        public_url = "https://web-no-replay.example.com"
+        upstream_url = "http://{web_addr}"
+        "#
+    ))
+    .unwrap();
+    let app = build_single_listener_app(cfg).await;
+
+    let sync_payload = r#"{"lists":{"all_rooms":{"ranges":[[0,20]]}}}"#;
+
+    for (host, sync_cnt, write_cnt, captured_body) in [
+        (
+            "direct-sync.example.com",
+            &direct_sync,
+            &direct_write,
+            &direct_body,
+        ),
+        ("ppv2-sync.example.com", &ppv2_sync, &ppv2_write, &ppv2_body),
+    ] {
+        // 1. Warm the upstream keep-alive pool with GET /versions (consume body so connection returns to pool).
+        let r_warm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_matrix/client/versions")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_warm.status(), StatusCode::OK, "warmup failed for {host}");
+        let _ = r_warm.into_body().collect().await.unwrap();
+
+        // 2. Sliding Sync POST hits the stale pooled socket that drops on attempt #1;
+        //    proxy MUST transparently replay the buffered payload and return 200 OK!
+        let r_sync = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?pos=1&timeout=30000")
+                    .header(header::HOST, host)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(sync_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_sync.status(),
+            StatusCode::OK,
+            "Sliding Sync POST should transparently recover on {host} (sync_cnt={})",
+            sync_cnt.load(Ordering::SeqCst)
+        );
+        let sync_resp_json: Value =
+            serde_json::from_slice(&r_sync.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(sync_resp_json["pos"], "2");
+        assert_eq!(sync_cnt.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            captured_body.lock().await.as_deref(),
+            Some(sync_payload),
+            "replayed Sliding Sync POST body must match exactly on {host}"
+        );
+
+        // 3. Non-idempotent write POST MUST NOT be replayed when upstream drops!
+        let r_write = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_matrix/client/v3/rooms/!abc:example.com/send/m.room.message/txn1")
+                    .header(header::HOST, host)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"msgtype":"m.text","body":"hello"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_write.status(),
+            StatusCode::BAD_GATEWAY,
+            "write POST drop must return 502 on {host}"
+        );
+        assert_eq!(
+            write_cnt.load(Ordering::SeqCst),
+            1,
+            "write POST MUST NOT be retried on {host}"
+        );
+    }
+
+    // 3b. Generic Web proxy POST MUST NEVER be replayed even if the path resembles Matrix sync!
+    let r_web_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/_matrix/client/unstable/org.matrix.simplified_msc3575/sync")
+                .header(header::HOST, "web-no-replay.example.com")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(sync_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_web_post.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        web_sync.load(Ordering::SeqCst),
+        1,
+        "generic Web proxy POST must never be retried"
+    );
+
+    // 4. Verify retry counters are exposed on both Prometheus `/_proxy/metrics` and JSON `/_proxy/info`.
+    let r_metrics = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_proxy/metrics")
+                .header(header::HOST, "direct-sync.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_metrics.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        r_metrics
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        metrics_text.contains("matrix_proxy_upstream_retries_total 2\n"),
+        "expected upstream_retries_total == 2, got:\n{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("matrix_proxy_proxy_protocol_retries_total 1\n"),
+        "expected proxy_protocol_retries_total == 1, got:\n{metrics_text}"
+    );
+
+    let r_info = app
+        .oneshot(
+            Request::builder()
+                .uri("/_proxy/info")
+                .header(header::HOST, "direct-sync.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_info.status(), StatusCode::OK);
+    let info_json: Value =
+        serde_json::from_slice(&r_info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(info_json["runtime"]["upstream_retries_total"], 2);
+}

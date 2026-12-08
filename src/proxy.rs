@@ -15,7 +15,7 @@ use crate::media_cache::{
     parse_matrix_media_route,
 };
 use crate::metrics::ProxyMetrics;
-use crate::ppv2_client::{MAX_METADATA_BODY_BYTES, Ppv2Client, maybe_gunzip};
+use crate::ppv2_client::{MAX_METADATA_BODY_BYTES, OutboundBody, Ppv2Client, maybe_gunzip};
 use crate::rewrite::{PublicContext, RewriteEngine, build_upstream_target_url};
 use crate::root_page::build_matrix_root_response;
 use crate::router::{RouteTarget, VhostRouter, classify_request, extract_request_host};
@@ -688,9 +688,9 @@ fn build_http_client(
         .http2_adaptive_window(true)
         .http2_initial_stream_window_size(256 * 1024)
         .http2_initial_connection_window_size(1024 * 1024)
-        .http2_max_frame_size(16 * 1024)
-        .http2_keep_alive_interval(Duration::from_secs(15))
-        .http2_keep_alive_timeout(Duration::from_secs(8))
+        .http2_max_frame_size(32 * 1024)
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(20))
         .http2_keep_alive_while_idle(true);
 
     if server.tcp_keepalive_secs > 0 {
@@ -1139,6 +1139,7 @@ fn runtime_metrics_json(state: &ListenerState, metrics: &ProxyMetrics) -> Value 
         "requests_total": metrics.requests_total.load(Ordering::Relaxed),
         "requests_active": metrics.requests_active.load(Ordering::Relaxed),
         "upstream_errors_total": metrics.upstream_errors_total.load(Ordering::Relaxed),
+        "upstream_retries_total": metrics.upstream_retries_total.load(Ordering::Relaxed),
         "proxy_protocol_retries_total": metrics.proxy_protocol_retries_total.load(Ordering::Relaxed),
         "hot_reload_enabled": state.runtime.server.hot_reload,
     })
@@ -1915,6 +1916,30 @@ async fn forward_request(
         || parts.headers.contains_key(http::header::TRANSFER_ENCODING);
 
     let req_method = parts.method.clone();
+    let mut outbound_body = match prepare_outbound_body(
+        kind,
+        &req_method,
+        target_url.path(),
+        &parts.headers,
+        has_body,
+        body,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            debug!(profile = %inst.profile.name, target_url = %target_url, error = %err, "client closed before completing request body");
+            return upstream_error_response(
+                kind,
+                StatusCode::BAD_REQUEST,
+                "Client closed connection while sending request body",
+            );
+        }
+    };
+    if let OutboundBody::Buffered(ref buf) = outbound_body {
+        out_headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(buf.len()));
+    }
+
     let mut media_ctx = MediaResponseContext {
         inst,
         media_cache: profile_media_cache,
@@ -1934,13 +1959,12 @@ async fn forward_request(
     if outbound_pp.is_enabled()
         && let Some(ppv2) = &inst.ppv2_client
     {
-        let req_body = if has_body { body } else { Body::empty() };
-        let upstream_fut = ppv2.send_request(
+        let upstream_fut = ppv2.send_request_with_replay(
             parts.method,
             &target_url,
             host_override,
             out_headers,
-            req_body,
+            &mut outbound_body,
             outbound_pp,
             Some(client.client_socket_addr()),
         );
@@ -2026,19 +2050,68 @@ async fn forward_request(
         host_override,
         inst.profile.upstream.outbound_proxy.is_some(),
     );
-    let mut upstream_req = http_client.request(parts.method, reqwest_url);
-    if let Some(host_ov) = host_override {
-        upstream_req = upstream_req.header(reqwest::header::HOST, host_ov);
-    }
-    for (name, value) in &out_headers {
-        upstream_req = upstream_req.header(name.clone(), value.clone());
-    }
-    if has_body {
-        upstream_req = upstream_req.body(reqwest::Body::wrap_stream(body.into_data_stream()));
-    }
+    let build_reqwest = |body_opt: Option<reqwest::Body>| {
+        let mut req = http_client.request(parts.method.clone(), reqwest_url.clone());
+        if let Some(host_ov) = host_override {
+            req = req.header(reqwest::header::HOST, host_ov);
+        }
+        for (name, value) in &out_headers {
+            req = req.header(name.clone(), value.clone());
+        }
+        if let Some(req_body) = body_opt {
+            req = req.body(req_body);
+        }
+        req
+    };
 
-    let upstream_resp = match upstream_req.send().await {
+    let can_replay = outbound_body.is_replayable();
+    let upstream_resp = match build_reqwest(outbound_body.into_reqwest_body())
+        .send()
+        .await
+    {
         Ok(r) => r,
+        Err(err) if can_replay && is_retryable_reqwest_error(&err) => {
+            state
+                .metrics
+                .upstream_retries_total
+                .fetch_add(1, Ordering::Relaxed);
+            debug!(
+                profile = %inst.profile.name,
+                target_url = %target_url,
+                is_connect = err.is_connect(),
+                error = %format!("{err:#}"),
+                "upstream transport failed on replayable request; retrying once"
+            );
+            if err.is_connect() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            match build_reqwest(outbound_body.into_reqwest_body())
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(retry_err) => {
+                    state
+                        .metrics
+                        .upstream_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    if retry_err.is_timeout() {
+                        warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{retry_err:#}"), "upstream request timed out after retry");
+                        return upstream_error_response(
+                            kind,
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Upstream server timed out",
+                        );
+                    }
+                    warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{retry_err:#}"), "upstream request failed after retry");
+                    return upstream_error_response(
+                        kind,
+                        StatusCode::BAD_GATEWAY,
+                        "Failed to connect to upstream server",
+                    );
+                }
+            }
+        }
         Err(err) => {
             state
                 .metrics
@@ -3364,4 +3437,92 @@ fn upstream_error_response(kind: ForwardKind, status: StatusCode, message: &str)
     } else {
         json_error(status, "M_UNKNOWN", message)
     }
+}
+
+/// Upper bound (64 KiB) for buffering strictly read-only Matrix `POST` request bodies
+/// (Sliding Sync / `keys/query`) so stale pooled connections can be transparently retried once
+/// without risking memory bloat or duplicate side effects.
+const MAX_REPLAYABLE_REQUEST_BODY_BYTES: usize = 64 * 1024;
+
+/// Strictly allowlists idempotent read-only Matrix `POST` endpoints that are safe to replay once
+/// when a pooled upstream TCP/H2 connection closes or resets before returning a response.
+/// Never includes message sends, uploads, auth/login/register, or generic Web proxy `POST`s.
+fn is_safe_replayable_matrix_post(kind: ForwardKind, method: &Method, path: &str) -> bool {
+    if kind != ForwardKind::Matrix || *method != Method::POST {
+        return false;
+    }
+    matches!(
+        path,
+        "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
+            | "/_matrix/client/unstable/org.matrix.msc3575/sync"
+            | "/_matrix/client/unstable/org.matrix.msc4186/sync"
+            | "/_matrix/client/v4/sync"
+            | "/_matrix/client/v3/keys/query"
+            | "/_matrix/client/r0/keys/query"
+    )
+}
+
+fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
+    !err.is_timeout() && !err.is_builder() && !err.is_redirect() && !err.is_decode()
+}
+
+async fn prepare_outbound_body(
+    kind: ForwardKind,
+    method: &Method,
+    path: &str,
+    req_headers: &HeaderMap,
+    has_body: bool,
+    mut body: Body,
+) -> std::result::Result<OutboundBody, String> {
+    if !has_body {
+        return Ok(OutboundBody::Empty);
+    }
+    if !is_safe_replayable_matrix_post(kind, method, path) {
+        return Ok(OutboundBody::Streaming(Some(body)));
+    }
+    if let Some(len) = req_headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && len > MAX_REPLAYABLE_REQUEST_BODY_BYTES
+    {
+        return Ok(OutboundBody::Streaming(Some(body)));
+    }
+
+    let mut chunks: Vec<Bytes> = Vec::with_capacity(2);
+    let mut total_len: usize = 0;
+
+    while let Some(frame_res) = body.frame().await {
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(err) => return Err(format!("failed to read client request body: {err}")),
+        };
+        if let Ok(data) = frame.into_data() {
+            if data.is_empty() {
+                continue;
+            }
+            total_len = total_len.saturating_add(data.len());
+            chunks.push(data);
+            if total_len > MAX_REPLAYABLE_REQUEST_BODY_BYTES {
+                // Smoothly fall back to streaming if a chunked payload exceeds 64 KiB.
+                let prefix =
+                    futures_util::stream::iter(chunks.into_iter().map(Ok::<Bytes, axum::Error>));
+                let reconstructed = Body::from_stream(prefix.chain(body.into_data_stream()));
+                return Ok(OutboundBody::Streaming(Some(reconstructed)));
+            }
+        }
+    }
+
+    let bytes = match chunks.len() {
+        0 => Bytes::new(),
+        1 => chunks.into_iter().next().unwrap_or_default(),
+        _ => {
+            let mut buf = Vec::with_capacity(total_len);
+            for chunk in chunks {
+                buf.extend_from_slice(&chunk);
+            }
+            Bytes::from(buf)
+        }
+    };
+    Ok(OutboundBody::Buffered(bytes))
 }

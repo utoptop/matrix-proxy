@@ -1,5 +1,5 @@
 # =============================================================================
-# matrix-proxy v2.1.0 — 优化版通用 HTTPS Web 高性能同步转发配置模板
+# matrix-proxy v2.5.0 — 优化版通用 HTTPS Web 高性能同步转发配置模板
 # =============================================================================
 # 适用场景：
 #   1. 单进程同时代理「任意通用 HTTPS/HTTP Web 站点、API、WebSocket、SSE、gRPC」
@@ -8,8 +8,8 @@
 #      - 1 核 VPS 自动启用单线程 current_thread 运行时（零跨线程 mimalloc 碎片）
 #      - 关闭 media_cache 纯流式零缓冲转发，稳态内存仅 ~8–15 MiB
 #      - 共享 Rustls 根证书 + TLS 1.3 1-RTT Session Ticket 复用 + Happy Eyeballs 异步 DNS
-#      - HTTP/2 自适应流控窗口（256 KiB 流 / 1 MiB 连接起步，按带宽动态放大）+ 15s PING 保活
-#      - Linux TCP_USER_TIMEOUT=15s 快速剔除半开死连接，支持 2 秒自动热重载
+#      - HTTP/2 自适应流控窗口（256 KiB 流 / 1 MiB 连接起步，32 KiB 帧）+ 20s PING 保活
+#      - Linux TCP_USER_TIMEOUT=30s 容忍瞬时抖动并剔除死连接，支持 2 秒自动热重载
 #
 # 运维指令：
 #   配置预检 : docker exec matrix-proxy matrix-proxy --check-config --config /app/conf/config.toml
@@ -65,9 +65,9 @@ rate_limit_burst = 200
 header_read_timeout_secs = 15
 max_rewrite_body_bytes = 2097152      # 2 MiB（仅 Matrix Auth 重写使用；Web 代理全程零缓冲透传）
 pool_max_idle_per_host = 16           # H2 单连接可复用 100+ 并发流，16 连接即可极省内存且高吞吐
-pool_idle_timeout_secs = 90           # 90 秒自动回收空闲上游 TLS 连接，避免闲置缓冲驻留内存
+pool_idle_timeout_secs = 50           # 50 秒回收空闲上游连接（严格低于上游常见 60s keep-alive，杜绝陈旧连接 502）
 proxy_protocol_pool_max_entries = 512 # 出站 PPv2 连接池上限，30 秒周期自动清理过期连接
-tcp_keepalive_secs = 15               # 配合 Linux TCP_USER_TIMEOUT=15s 快速剔除死链路
+tcp_keepalive_secs = 30               # 配合 Linux TCP_USER_TIMEOUT=30s 兼顾网络抖动与死链清理
 tcp_nodelay = true                    # 关闭 Nagle 算法，最小化首字节时间 (TTFB)
 listen_backlog = 4096
 

@@ -895,10 +895,10 @@ async fn serve_listener(
                         .adaptive_window(true)
                         .initial_stream_window_size(256 * 1024)
                         .initial_connection_window_size(1024 * 1024)
-                        .max_frame_size(16 * 1024)
-                        .max_concurrent_streams(256)
-                        .keep_alive_interval(Duration::from_secs(15))
-                        .keep_alive_timeout(Duration::from_secs(8));
+                        .max_frame_size(32 * 1024)
+                        .max_concurrent_streams(512)
+                        .keep_alive_interval(Duration::from_secs(20))
+                        .keep_alive_timeout(Duration::from_secs(20));
 
                     if let Some(acceptor) = cfg.tls_acceptor.as_ref() {
                         let tls_stream = match tokio::time::timeout(

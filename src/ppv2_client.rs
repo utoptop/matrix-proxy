@@ -9,6 +9,7 @@ use crate::ws::{
 use ahash::AHashMap;
 use anyhow::{Context, Result, anyhow};
 use axum::body::Body;
+use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 
@@ -16,6 +17,39 @@ use http_body_util::{BodyExt, Limited};
 pub const MAX_METADATA_BODY_BYTES: usize = 1024 * 1024;
 /// Strict upper bound (8 MiB) for decompressed buffered bodies (prevents gzip/deflate bombs).
 pub const MAX_DECOMPRESS_BYTES: usize = 8 * 1024 * 1024;
+
+/// Request body representation supporting zero-copy (`Bytes::clone`) replay on stale pooled
+/// connections for strictly safe, idempotent requests (`GET`/`HEAD`/`OPTIONS` and read-only
+/// Matrix Sliding Sync / `keys/query` `POST` payloads <= 64 KiB).
+pub enum OutboundBody {
+    Empty,
+    Buffered(Bytes),
+    Streaming(Option<Body>),
+}
+
+impl OutboundBody {
+    pub fn is_replayable(&self) -> bool {
+        matches!(self, Self::Empty | Self::Buffered(_))
+    }
+
+    pub fn into_hyper_body(&mut self) -> Body {
+        match self {
+            Self::Empty => Body::empty(),
+            Self::Buffered(b) => Body::from(b.clone()),
+            Self::Streaming(slot) => slot.take().unwrap_or_else(Body::empty),
+        }
+    }
+
+    pub fn into_reqwest_body(&mut self) -> Option<reqwest::Body> {
+        match self {
+            Self::Empty => None,
+            Self::Buffered(b) => Some(reqwest::Body::from(b.clone())),
+            Self::Streaming(slot) => slot
+                .take()
+                .map(|b| reqwest::Body::wrap_stream(b.into_data_stream())),
+        }
+    }
+}
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use parking_lot::Mutex;
@@ -142,8 +176,6 @@ impl Ppv2Client {
 
     /// Sends a streaming HTTP request to `target_url` with a PROXY Protocol v1/v2 header for `client_addr`
     /// (`None` sends a LOCAL/UNKNOWN header for proxy-originated discovery probes).
-    /// Automatically retries once on a fresh TCP+PROXY+TLS connection if a pooled idle connection
-    /// became stale before request transmission (eliminates transient 502s after upstream keepalive close).
     #[allow(clippy::too_many_arguments)]
     pub async fn send_request(
         &self,
@@ -152,6 +184,37 @@ impl Ppv2Client {
         host_override: Option<&str>,
         headers: HeaderMap,
         body: Body,
+        proto: ProxyProtocol,
+        client_addr: Option<SocketAddr>,
+    ) -> Result<Response<Incoming>> {
+        let mut outbound = if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+            OutboundBody::Empty
+        } else {
+            OutboundBody::Streaming(Some(body))
+        };
+        self.send_request_with_replay(
+            method,
+            target_url,
+            host_override,
+            headers,
+            &mut outbound,
+            proto,
+            client_addr,
+        )
+        .await
+    }
+
+    /// Sends an HTTP request over PROXY Protocol v1/v2 with automatic single-shot transparent retry
+    /// on stale pooled H2/H1 sockets or transient upstream resets for replayable `OutboundBody`s
+    /// (covering `GET`/`HEAD`/`OPTIONS` AND read-only Matrix Sliding Sync / `keys/query` `POST`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_request_with_replay(
+        &self,
+        method: Method,
+        target_url: &Url,
+        host_override: Option<&str>,
+        headers: HeaderMap,
+        body: &mut OutboundBody,
         proto: ProxyProtocol,
         client_addr: Option<SocketAddr>,
     ) -> Result<Response<Incoming>> {
@@ -188,12 +251,26 @@ impl Ppv2Client {
             }
         };
 
-        let can_replay_body = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let can_replay_body = body.is_replayable();
 
-        // Try pooled connection first; if stale before transmission (or safe idempotent replay), reconnect once.
-        let (conn, was_reused) = self
+        // Try pooled connection first; on transient connect error for replayable requests, retry once after 100ms.
+        let (conn, was_reused) = match self
             .checkout_or_connect(&key, &host, port, use_tls, proto, client_addr)
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) if can_replay_body => {
+                self.evict_h2(&key);
+                self.record_retry();
+                debug!(host = %host, port, error = %err, "PROXY Protocol connect failed on replayable request; retrying once");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let fresh = self
+                    .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
+                    .await?;
+                (fresh, false)
+            }
+            Err(err) => return Err(err),
+        };
 
         match conn {
             SelectedConn::H2(mut sender) => {
@@ -205,24 +282,39 @@ impl Ppv2Client {
                         let fresh = self
                             .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
                             .await?;
-                        let req = build_hyper_req(&method, &pq, &host_hdr, &headers, body)?;
+                        let req = build_hyper_req(
+                            &method,
+                            &pq,
+                            &host_hdr,
+                            &headers,
+                            body.into_hyper_body(),
+                        )?;
                         return self.dispatch_on_conn(&key, fresh, req).await;
                     }
                     return Err(err).context("upstream H2 sender not ready");
                 }
 
-                let req = build_hyper_req(&method, &pq, &host_hdr, &headers, body)?;
+                let req =
+                    build_hyper_req(&method, &pq, &host_hdr, &headers, body.into_hyper_body())?;
                 match sender.send_request(req).await {
                     Ok(resp) => Ok(resp),
-                    Err(err) if was_reused && can_replay_body => {
+                    Err(err) if can_replay_body => {
                         self.evict_h2(&key);
                         self.record_retry();
-                        debug!(host = %host, port, error = %err, "pooled PROXY Protocol H2 request failed on idempotent method; retrying once");
+                        debug!(host = %host, port, was_reused, error = %err, "PROXY Protocol H2 request failed on replayable request; reconnecting and retrying once");
+                        if !was_reused {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                         let fresh = self
                             .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
                             .await?;
-                        let retry_req =
-                            build_hyper_req(&method, &pq, &host_hdr, &headers, Body::empty())?;
+                        let retry_req = build_hyper_req(
+                            &method,
+                            &pq,
+                            &host_hdr,
+                            &headers,
+                            body.into_hyper_body(),
+                        )?;
                         self.dispatch_on_conn(&key, fresh, retry_req).await
                     }
                     Err(err) => {
@@ -239,13 +331,20 @@ impl Ppv2Client {
                         let fresh = self
                             .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
                             .await?;
-                        let req = build_hyper_req(&method, &pq, &host_hdr, &headers, body)?;
+                        let req = build_hyper_req(
+                            &method,
+                            &pq,
+                            &host_hdr,
+                            &headers,
+                            body.into_hyper_body(),
+                        )?;
                         return self.dispatch_on_conn(&key, fresh, req).await;
                     }
                     return Err(err).context("upstream H1 sender not ready");
                 }
 
-                let req = build_hyper_req(&method, &pq, &host_hdr, &headers, body)?;
+                let req =
+                    build_hyper_req(&method, &pq, &host_hdr, &headers, body.into_hyper_body())?;
                 match sender.send_request(req).await {
                     Ok(resp) => {
                         if !sender.is_closed() && sender.is_ready() {
@@ -253,14 +352,22 @@ impl Ppv2Client {
                         }
                         Ok(resp)
                     }
-                    Err(err) if was_reused && can_replay_body => {
+                    Err(err) if can_replay_body => {
                         self.record_retry();
-                        debug!(host = %host, port, error = %err, "pooled PROXY Protocol H1 request failed on idempotent method; retrying once");
+                        debug!(host = %host, port, was_reused, error = %err, "PROXY Protocol H1 request failed on replayable request; reconnecting and retrying once");
+                        if !was_reused {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                         let fresh = self
                             .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
                             .await?;
-                        let retry_req =
-                            build_hyper_req(&method, &pq, &host_hdr, &headers, Body::empty())?;
+                        let retry_req = build_hyper_req(
+                            &method,
+                            &pq,
+                            &host_hdr,
+                            &headers,
+                            body.into_hyper_body(),
+                        )?;
                         self.dispatch_on_conn(&key, fresh, retry_req).await
                     }
                     Err(err) => Err(err).context("upstream H1 request failed"),
@@ -311,6 +418,7 @@ impl Ppv2Client {
         if let Some(m) = &self.metrics {
             m.proxy_protocol_retries_total
                 .fetch_add(1, Ordering::Relaxed);
+            m.upstream_retries_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -489,9 +597,9 @@ impl Ppv2Client {
                 .adaptive_window(true)
                 .initial_stream_window_size(256 * 1024)
                 .initial_connection_window_size(1024 * 1024)
-                .max_frame_size(16 * 1024)
-                .keep_alive_interval(Duration::from_secs(15))
-                .keep_alive_timeout(Duration::from_secs(8))
+                .max_frame_size(32 * 1024)
+                .keep_alive_interval(Duration::from_secs(20))
+                .keep_alive_timeout(Duration::from_secs(20))
                 .keep_alive_while_idle(true);
 
             let (sender, conn) = h2_builder
@@ -726,11 +834,12 @@ pub fn configure_tcp_socket(stream: &TcpStream, nodelay: bool, keepalive: Durati
         }
         let _ = sock_ref.set_tcp_keepalive(&ka);
     }
-    // On Linux, cap unacknowledged TCP retransmission stalls at 15s instead of the default ~15min
-    // so blackholed upstream links fail over and reconnect immediately for Matrix `/sync`.
+    // On Linux, cap unacknowledged TCP retransmission stalls at 30s (matching Matrix /sync long-poll
+    // cadence) so brief packet loss bursts don't tear down multiplexed H2 sockets prematurely while
+    // blackholed links still fail over fast instead of hanging for ~15min.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let _ = sock_ref.set_tcp_user_timeout(Some(Duration::from_secs(15)));
+        let _ = sock_ref.set_tcp_user_timeout(Some(Duration::from_secs(30)));
     }
 }
 

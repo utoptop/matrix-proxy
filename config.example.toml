@@ -1,5 +1,5 @@
 # =============================================================================
-# matrix-proxy v2.1.0 — Clean Configuration Reference (Matrix + Generic HTTPS Web)
+# matrix-proxy v2.5.0 — Clean Configuration Reference (Matrix + Generic HTTPS Web)
 # =============================================================================
 # THREE SIMPLE LAYERS (Highest -> Lowest Precedence):
 #   1. `[[proxies]]` / `[[web_proxies]]` — Per-node config (ALWAYS wins over `[defaults]` & `[server]`)
@@ -60,7 +60,7 @@ rate_limit_burst = 200
 header_read_timeout_secs = 15
 max_rewrite_body_bytes = 4194304    # 4 MiB max buffer for Auth HTML/JSON rewriting
 pool_max_idle_per_host = 16         # HTTP/2 multiplexes 100+ streams/conn; 16 keeps idle TLS RAM tiny
-pool_idle_timeout_secs = 90
+pool_idle_timeout_secs = 50         # Strictly < typical 60s upstream HAProxy/Nginx keep-alive
 proxy_protocol_pool_max_entries = 512
 tcp_keepalive_secs = 30
 tcp_nodelay = true
