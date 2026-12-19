@@ -2414,8 +2414,11 @@ fn validate_custom_headers(
     for (k, v) in map {
         let name = k.trim();
         let val = v.trim();
-        let _ = HeaderName::from_bytes(name.as_bytes())
+        let parsed = HeaderName::from_bytes(name.as_bytes())
             .with_context(|| format!("invalid header name '{name}' in {label}"))?;
+        if parsed == http::header::CONTENT_LENGTH || crate::proxy::is_hop_by_hop_header(&parsed) {
+            bail!("proxy manages header '{name}' in {label}");
+        }
         let _ = HeaderValue::from_str(val)
             .with_context(|| format!("invalid header value for '{name}' in {label}"))?;
         out.push((name.to_string(), val.to_string()));

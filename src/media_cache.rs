@@ -47,6 +47,7 @@ const PRELOAD_RECENT_MAX_ENTRIES: usize = 4096;
 const MAX_HINTS_PER_PAYLOAD: usize = 24;
 const DISK_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub const IMMUTABLE_MEDIA_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+pub const PRIVATE_MEDIA_CACHE_CONTROL: &str = "private, no-store";
 pub const NO_STORE_CACHE_CONTROL: &str = "no-store";
 
 /// Fixed-size binary SHA-256 cache key (32 bytes inline, zero heap allocations).
@@ -114,7 +115,11 @@ impl MediaRouteInfo {
             compute_cache_key_raw(
                 profile_name,
                 upstream_origin,
-                "tn",
+                if self.requires_auth() {
+                    "auth-tn"
+                } else {
+                    "public-tn"
+                },
                 &self.server_name,
                 &self.media_id,
                 &self.canonical_query,
@@ -123,7 +128,11 @@ impl MediaRouteInfo {
             compute_cache_key_raw(
                 profile_name,
                 upstream_origin,
-                "dl",
+                if self.requires_auth() {
+                    "auth-dl"
+                } else {
+                    "public-dl"
+                },
                 &self.server_name,
                 &self.media_id,
                 self.file_name.as_deref().unwrap_or(""),
@@ -153,6 +162,7 @@ impl MediaRouteInfo {
 }
 
 pub fn cache_key_for_download(
+    authenticated: bool,
     profile_name: &str,
     upstream_origin: &str,
     server_name: &str,
@@ -161,7 +171,11 @@ pub fn cache_key_for_download(
     compute_cache_key_raw(
         profile_name,
         upstream_origin,
-        "dl",
+        if authenticated {
+            "auth-dl"
+        } else {
+            "public-dl"
+        },
         server_name,
         media_id,
         "",
@@ -169,6 +183,7 @@ pub fn cache_key_for_download(
 }
 
 pub fn cache_key_for_thumbnail(
+    authenticated: bool,
     profile_name: &str,
     upstream_origin: &str,
     server_name: &str,
@@ -182,7 +197,11 @@ pub fn cache_key_for_thumbnail(
     compute_cache_key_raw(
         profile_name,
         upstream_origin,
-        "tn",
+        if authenticated {
+            "auth-tn"
+        } else {
+            "public-tn"
+        },
         server_name,
         media_id,
         &query,
@@ -739,7 +758,7 @@ struct Negative404Entry {
 
 pub enum InFlightOutcome {
     Leader(InFlightGuard),
-    Waiter(Arc<Notify>),
+    Waiter(tokio::sync::futures::OwnedNotified),
 }
 
 pub struct InFlightGuard {
@@ -897,8 +916,8 @@ impl MediaCache {
         self.disk_dir.is_some()
     }
 
-    pub fn record_verified_token(&self, profile: &str, token: &str) {
-        let hash = token_hash(profile, token);
+    pub fn record_verified_token(&self, profile: &str, origin: &str, token: &str) {
+        let hash = token_hash(profile, origin, token);
         let now = Instant::now();
         let mut map = self.verified_tokens[shard_of(&hash)].lock();
         if map.len() >= MAX_VERIFIED_TOKENS_PER_SHARD && !map.contains_key(&hash) {
@@ -911,13 +930,13 @@ impl MediaCache {
         map.insert(hash, now);
     }
 
-    pub fn revoke_token(&self, profile: &str, token: &str) {
-        let hash = token_hash(profile, token);
+    pub fn revoke_token(&self, profile: &str, origin: &str, token: &str) {
+        let hash = token_hash(profile, origin, token);
         self.verified_tokens[shard_of(&hash)].lock().remove(&hash);
     }
 
-    pub fn is_token_verified(&self, profile: &str, token: &str) -> bool {
-        let hash = token_hash(profile, token);
+    pub fn is_token_verified(&self, profile: &str, origin: &str, token: &str) -> bool {
+        let hash = token_hash(profile, origin, token);
         let now = Instant::now();
         let mut map = self.verified_tokens[shard_of(&hash)].lock();
         match map.get(&hash).copied() {
@@ -1072,7 +1091,7 @@ impl MediaCache {
     pub fn begin_in_flight(self: &Arc<Self>, key: &CacheKey) -> InFlightOutcome {
         let mut map = self.in_flight[shard_of(key)].lock();
         if let Some(notify) = map.get(key) {
-            return InFlightOutcome::Waiter(Arc::clone(notify));
+            return InFlightOutcome::Waiter(Arc::clone(notify).notified_owned());
         }
         let notify = Arc::new(Notify::new());
         map.insert(*key, notify);
@@ -1279,8 +1298,15 @@ impl MediaCache {
             .body(Body::empty())?);
         }
 
+        // If-Range accepts only a strong matching ETag here. The cache has
+        // no Last-Modified validator, so dates fall back to a full response.
         let range_req = req_headers
             .get(http::header::RANGE)
+            .filter(|_| {
+                req_headers.get(http::header::IF_RANGE).is_none_or(|v| {
+                    etag.starts_with('"') && v.to_str().is_ok_and(|s| s.trim() == etag)
+                })
+            })
             .and_then(|v| v.to_str().ok())
             .and_then(|raw| parse_http_byte_range(raw, meta.body_len));
 
@@ -1483,7 +1509,14 @@ fn build_common_media_headers(
     include_representation_headers: bool,
 ) -> axum::http::response::Builder {
     builder = builder
-        .header(http::header::CACHE_CONTROL, IMMUTABLE_MEDIA_CACHE_CONTROL)
+        .header(
+            http::header::CACHE_CONTROL,
+            if meta.requires_auth {
+                PRIVATE_MEDIA_CACHE_CONTROL
+            } else {
+                IMMUTABLE_MEDIA_CACHE_CONTROL
+            },
+        )
         .header(http::header::ACCEPT_RANGES, "bytes")
         .header(http::header::ETAG, etag)
         .header("x-matrix-proxy-cache", cache_tag)
@@ -1516,7 +1549,10 @@ fn stream_file_region(file: tokio::fs::File, total_len: u64) -> Body {
         let to_read = (remaining as usize).min(DISK_STREAM_CHUNK_BYTES);
         let mut buf = vec![0u8; to_read];
         match f.read(&mut buf).await {
-            Ok(0) => None,
+            Ok(0) => Some((
+                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+                (f, 0),
+            )),
             Ok(n) => {
                 buf.truncate(n);
                 Some((
@@ -2368,6 +2404,7 @@ impl MediaPreloader {
                     MxcHint::Avatar { server, media_id } => {
                         for spec in &avatar_sizes {
                             let key = cache_key_for_thumbnail(
+                                use_auth_v1,
                                 &this.profile.name,
                                 &upstream_origin,
                                 &server,
@@ -2390,6 +2427,7 @@ impl MediaPreloader {
                     }
                     MxcHint::MediaDownload { server, media_id } => {
                         let key = cache_key_for_download(
+                            use_auth_v1,
                             &this.profile.name,
                             &upstream_origin,
                             &server,
@@ -2428,6 +2466,7 @@ impl MediaPreloader {
             return;
         }
         let key = cache_key_for_download(
+            route.requires_auth(),
             &self.profile.name,
             upstream_origin,
             &route.server_name,
@@ -2554,9 +2593,14 @@ async fn execute_preload_job(
         )
         .await
     } else {
+        let url = crate::ws::reqwest_url_for_sni(
+            &job.target_url,
+            host_override,
+            profile.upstream.outbound_proxy.is_some(),
+        );
         fetch_preload_reqwest(
             stream_client,
-            &job.target_url,
+            &url,
             host_override,
             out_headers,
             max_bytes,
@@ -2748,7 +2792,27 @@ pub fn build_compact_meta_from_headers(
     }
 }
 
+pub fn allows_media_storage(headers: &HeaderMap) -> bool {
+    !headers.contains_key(http::header::SET_COOKIE)
+        && headers
+            .get_all(http::header::CACHE_CONTROL)
+            .iter()
+            .all(|v| {
+                v.to_str().is_ok_and(|raw| {
+                    raw.split(',').all(|part| {
+                        let name = part.split('=').next().unwrap_or_default().trim();
+                        !["no-store", "private", "no-cache"]
+                            .iter()
+                            .any(|x| name.eq_ignore_ascii_case(x))
+                    })
+                })
+            })
+}
+
 pub fn is_cacheable_media_headers(headers: &HeaderMap, max_bytes: usize) -> bool {
+    if !allows_media_storage(headers) {
+        return false;
+    }
     if let Some(ce) = headers
         .get(http::header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -2810,9 +2874,11 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn token_hash(profile: &str, token: &str) -> CacheKey {
+fn token_hash(profile: &str, origin: &str, token: &str) -> CacheKey {
     let mut ctx = digest::Context::new(&digest::SHA256);
     ctx.update(profile.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(origin.as_bytes());
     ctx.update(b"\0");
     ctx.update(token.as_bytes());
     let d = ctx.finish();
@@ -2911,6 +2977,7 @@ mod tests {
         assert_eq!(
             r1.cache_key("p", "https://hs.example.org"),
             cache_key_for_thumbnail(
+                true,
                 "p",
                 "https://hs.example.org",
                 "example.org",
@@ -2922,6 +2989,23 @@ mod tests {
             r1.full_download_upstream_path(),
             "/_matrix/client/v1/media/download/example.org/abc123"
         );
+    }
+
+    #[test]
+    fn media_storage_policy_respects_all_cache_control_fields() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=600"),
+        );
+        assert!(is_cacheable_media_headers(&headers, 1024));
+        for value in ["private", "public, No-Store", "no-cache"] {
+            let mut response = headers.clone();
+            response.append(http::header::CACHE_CONTROL, HeaderValue::from_static(value));
+            assert!(!is_cacheable_media_headers(&response, 1024));
+        }
+        headers.insert(http::header::SET_COOKIE, HeaderValue::from_static("x=y"));
+        assert!(!is_cacheable_media_headers(&headers, 1024));
     }
 
     #[test]
@@ -3110,11 +3194,12 @@ mod tests {
         ));
 
         // Token verification + immediate revocation
-        assert!(!cache.is_token_verified("prof", "syt_secret"));
-        cache.record_verified_token("prof", "syt_secret");
-        assert!(cache.is_token_verified("prof", "syt_secret"));
-        cache.revoke_token("prof", "syt_secret");
-        assert!(!cache.is_token_verified("prof", "syt_secret"));
+        assert!(!cache.is_token_verified("prof", "https://hs", "syt_secret"));
+        cache.record_verified_token("prof", "https://hs", "syt_secret");
+        assert!(cache.is_token_verified("prof", "https://hs", "syt_secret"));
+        assert!(!cache.is_token_verified("prof", "https://other", "syt_secret"));
+        cache.revoke_token("prof", "https://hs", "syt_secret");
+        assert!(!cache.is_token_verified("prof", "https://hs", "syt_secret"));
 
         // Negative 404 cache enforces auth isolation and clears cleanly once stored.
         let key_missing = sha256_key(b"missing-avatar");

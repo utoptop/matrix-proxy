@@ -2154,6 +2154,8 @@ async fn media_edge_cache_enforces_auth_serves_ram_disk_range_and_304() {
     let big_for_route = Arc::clone(&big_payload);
 
     let hs_app = Router::new()
+        .route("/_matrix/client/versions", get(|| async { "{}" }))
+        .route("/_matrix/client/v3/logout", post(|| async { "{}" }))
         .route(
             "/_matrix/client/v3/sync",
             get(move |headers: axum::http::HeaderMap| {
@@ -2308,7 +2310,7 @@ async fn media_edge_cache_enforces_auth_serves_ram_disk_range_and_304() {
     );
     assert_eq!(
         r_miss.headers().get(header::CACHE_CONTROL).unwrap(),
-        "public, max-age=31536000, immutable"
+        "private, no-store"
     );
     assert_eq!(body_text(r_miss).await, "WEBP-AVATAR-BYTES");
     assert_eq!(thumb_hits.load(Ordering::SeqCst), 1);
@@ -2424,6 +2426,84 @@ async fn media_edge_cache_enforces_auth_serves_ram_disk_range_and_304() {
     let got_slice = r_big_range.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(got_slice.as_ref(), &big_payload[10..=29]);
     assert_eq!(dl_hits.load(Ordering::SeqCst), 1);
+
+    let fetch = |method, uri, token: &'static str| {
+        app.clone().oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "media-cache.example.com")
+                .header(header::AUTHORIZATION, token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let media = "/_matrix/client/v1/media/download/hs.test/blob1";
+    let invalid = "Bearer unverified";
+    assert_eq!(
+        fetch(Method::GET, "/_matrix/client/versions", invalid)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        fetch(Method::GET, media, invalid).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Unmatched or weak If-Range validators must not splice an old download
+    // together with bytes from the new representation.
+    for validator in ["\"old-version\"", "W/\"weak\""] {
+        let full = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(media)
+                    .header(header::HOST, "media-cache.example.com")
+                    .header(header::AUTHORIZATION, "Bearer syt_valid_tok")
+                    .header(header::RANGE, "bytes=4-7")
+                    .header(header::IF_RANGE, validator)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            full.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            big_payload.as_slice()
+        );
+    }
+    assert_eq!(dl_hits.load(Ordering::SeqCst), 1);
+
+    let valid = "Bearer syt_valid_tok";
+    assert_eq!(
+        fetch(Method::POST, "/_matrix/client/v3/logout", valid)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    token_valid.store(false, Ordering::SeqCst);
+    assert_eq!(
+        fetch(Method::GET, media, valid).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    token_valid.store(true, Ordering::SeqCst);
+    assert_eq!(
+        fetch(Method::GET, "/_matrix/client/v3/sync", valid)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 
     // 7. Token revocation: once upstream returns 401 on /sync, cached media is no longer served to that token!
     token_valid.store(false, Ordering::SeqCst);
@@ -4237,4 +4317,398 @@ async fn stale_connection_transparently_replays_sliding_sync_post_and_skips_writ
     let info_json: Value =
         serde_json::from_slice(&r_info.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(info_json["runtime"]["upstream_retries_total"], 2);
+}
+
+async fn web_app(origin: &str, server: &str) -> Router {
+    let config = format!(
+        r#"
+        [server]
+        {server}
+
+        [[web_proxies]]
+        name = "files"
+        public_url = "https://files.test"
+        upstream_url = "{origin}"
+        outbound_proxy = "direct"
+
+        [[web_proxies]]
+        name = "other"
+        public_url = "https://other.test"
+        upstream_url = "{origin}/other"
+        outbound_proxy = "direct"
+    "#
+    );
+    build_single_listener_app(Config::from_toml_str(&config).unwrap()).await
+}
+
+#[tokio::test]
+async fn http2_authority_routes_webdav_and_preserves_get_payload() {
+    let origin = spawn_mock_router(Router::new().fallback(|req: Request<Body>| async move {
+        let destination = req
+            .headers()
+            .get("destination")
+            .map(|v| v.to_str().unwrap())
+            .unwrap_or("")
+            .to_owned();
+        let uri = req.uri().to_string();
+        let body = req.into_body().collect().await.unwrap().to_bytes();
+        format!("{uri} {destination} {}", String::from_utf8_lossy(&body))
+    }))
+    .await;
+    let app = web_app(&format!("{origin}/base"), "").await;
+    for method in ["COPY", "MOVE"] {
+        for (destination, expected) in [
+            (
+                "https://files.test/sub/a%20b?rev=1",
+                format!("{origin}/base/sub/a%20b?rev=1"),
+            ),
+            (
+                "https://another.test/file",
+                "https://another.test/file".to_string(),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .version(http::Version::HTTP_2)
+                        .uri("https://files.test/dir/source")
+                        .header("destination", destination)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                body_text(resp).await,
+                format!("/base/dir/source {expected} ")
+            );
+        }
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .version(http::Version::HTTP_2)
+                .uri("https://other.test/search")
+                .body(Body::from_stream(futures_util::stream::iter([Ok::<
+                    _,
+                    std::io::Error,
+                >(
+                    "filter"
+                )])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_text(resp).await, "/base/other/search  filter");
+    let conflict = app
+        .oneshot(
+            Request::builder()
+                .version(http::Version::HTTP_2)
+                .uri("https://files.test/a")
+                .header(header::HOST, "other.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn streaming_permit_survives_headers_and_releases_on_disconnect() {
+    let origin = spawn_mock_router(Router::new().route(
+        "/events",
+        get(|| async {
+            let stream = futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+            Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }),
+    ))
+    .await;
+    let app = web_app(&origin, "max_concurrent_requests = 1").await;
+    let get = |path| {
+        app.clone().oneshot(
+            Request::builder()
+                .uri(path)
+                .header(header::HOST, "files.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let first = get("/events").await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        get("/events").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        get("/_proxy/health").await.unwrap().status(),
+        StatusCode::OK
+    );
+    drop(first);
+    assert_eq!(get("/events").await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn websocket_rejection_preserves_body_and_removes_connection_tokens() {
+    let origin = spawn_mock_router(Router::new().route(
+        "/ws",
+        get(|headers: HeaderMap| async move {
+            assert_eq!(headers[header::CONNECTION], "Upgrade");
+            assert!(!headers.contains_key("x-transport"));
+            assert!(!headers.contains_key(header::PROXY_AUTHORIZATION));
+            Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header(header::CONNECTION, "x-origin-hop")
+                .header("x-origin-hop", "remove")
+                .body(Body::from("denied"))
+                .unwrap()
+        }),
+    ))
+    .await;
+    let app = web_app(&origin, "").await;
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/ws")
+                .header(header::HOST, "files.test")
+                .header(header::CONNECTION, "keep-alive, X-Transport")
+                .header(header::CONNECTION, "Upgrade")
+                .header("x-transport", "remove")
+                .header(header::PROXY_AUTHORIZATION, "remove")
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!resp.headers().contains_key("x-origin-hop"));
+    assert!(!resp.headers().contains_key(header::CONNECTION));
+    assert_eq!(body_text(resp).await, "denied");
+}
+
+#[tokio::test]
+async fn cloud_range_and_streaming_upload_preserve_bytes_and_validators() {
+    let origin = spawn_mock_router(Router::new().fallback(|req: Request<Body>| async move {
+        if req.method() == Method::PUT {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            return Response::new(Body::from(body));
+        }
+        assert_eq!(req.headers()[header::IF_RANGE], "\"v1\"");
+        assert_eq!(req.headers()[header::RANGE], "bytes=3-5");
+        Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::ETAG, "\"v1\"")
+            .header(header::CONTENT_RANGE, "bytes 3-5/10")
+            .body(Body::from("345"))
+            .unwrap()
+    }))
+    .await;
+    let app = web_app(&origin, "").await;
+    let data = bytes::Bytes::from((0..65536).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let chunk = data.clone();
+    let payload = Body::from_stream(futures_util::stream::iter(
+        (0..64).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+    ));
+    let upload = app
+        .clone()
+        .oneshot(
+            Request::put("/file")
+                .header(header::HOST, "files.test")
+                .body(payload)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let echoed = upload.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(echoed.len(), 64 * data.len());
+    assert!(echoed.chunks(data.len()).all(|c| c == data));
+    let part = app
+        .oneshot(
+            Request::get("/file")
+                .header(header::HOST, "files.test")
+                .header(header::RANGE, "bytes=3-5")
+                .header(header::IF_RANGE, "\"v1\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(part.headers()[header::CONTENT_RANGE], "bytes 3-5/10");
+    assert_eq!(part.headers()[header::ETAG], "\"v1\"");
+    assert_eq!(body_text(part).await, "345");
+}
+
+#[tokio::test]
+async fn websocket_tunnel_counts_against_limit_until_disconnect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Duration, timeout};
+    let origin = spawn_mock_router(Router::new().route(
+        "/ws",
+        get(|mut req: Request<Body>| async move {
+            let upgrade = hyper::upgrade::on(&mut req);
+            tokio::spawn(async move {
+                let mut stream = TokioIo::new(upgrade.await.unwrap());
+                let mut frame = [0; 8];
+                stream.read_exact(&mut frame).await.unwrap();
+                assert_eq!(frame, [0x82, 0x82, 1, 2, 3, 4, 41, 40]);
+                stream.write_all(&[0x82, 2, 40, 42]).await.unwrap();
+                let _ = stream.read_u8().await;
+            });
+            Response::builder()
+                .status(101)
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                .body(Body::empty())
+                .unwrap()
+        }),
+    ))
+    .await;
+    let app = web_app(&origin, "max_concurrent_requests = 1").await;
+    let edge = spawn_mock_router(app.clone()).await;
+    let mut stream = tokio::net::TcpStream::connect(edge.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    let next = || {
+        app.clone().oneshot(
+            Request::get("/absent")
+                .header(header::HOST, "files.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    timeout(Duration::from_secs(5), async {
+        stream.write_all(b"GET /ws HTTP/1.1\r\nHost: files.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(stream.read_u8().await.unwrap());
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 101"));
+        stream.write_all(&[0x82, 0x82, 1, 2, 3, 4, 41, 40]).await.unwrap();
+        let mut reply = [0; 4];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [0x82, 2, 40, 42]);
+        assert_eq!(next().await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(stream);
+        loop {
+            let status = next().await.unwrap().status();
+            if status == StatusCode::NOT_FOUND { break; }
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn ppv2_reuses_drained_http1_stream_for_same_client() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::Duration;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                read_ppv2_header(&mut stream).await.unwrap();
+                loop {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let Ok(byte) = stream.read_u8().await else {
+                            return;
+                        };
+                        head.push(byte);
+                    }
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    stream.write_all(b"data").await.unwrap();
+                }
+            });
+        }
+    });
+    let config = format!(
+        r#"
+        [[web_proxies]]
+        name = "pp"
+        public_url = "https://files.test"
+        upstream_url = "http://{addr}"
+        upstream_proxy_protocol = "v2"
+    "#
+    );
+    let app = build_single_listener_app(Config::from_toml_str(&config).unwrap()).await;
+    for ip in ["192.0.2.7", "192.0.2.7", "192.0.2.8"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/file")
+                    .header(header::HOST, "files.test")
+                    .header("x-forwarded-for", ip)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body_text(resp).await, "data");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn auth_cors_credentials_are_limited_to_known_public_origins() {
+    let origin = spawn_mock_router(Router::new().route("/token", post(|| async { "ok" }))).await;
+    let config = format!(
+        r#"
+        [[proxies]]
+        name = "auth"
+        matrix_proxy_public_url = "https://matrix.test"
+        matrix_proxy_public_auth_url = "https://auth.test"
+        upstream_matrix_server_url = "{origin}"
+        upstream_matrix_auth_url = "{origin}"
+        merge_upstream_well_known = false
+    "#
+    );
+    let app = build_single_listener_app(Config::from_toml_str(&config).unwrap()).await;
+    for method in [Method::OPTIONS, Method::POST] {
+        for (origin, allowed) in [
+            ("https://matrix.test", true),
+            ("https://unrelated.test", false),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri("/token")
+                        .header(header::HOST, "auth.test")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(resp.status().is_success());
+            assert_eq!(
+                resp.headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+                allowed
+            );
+            if allowed {
+                assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+            }
+        }
+    }
 }

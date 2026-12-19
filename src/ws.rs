@@ -5,6 +5,10 @@ use crate::config::{
 };
 use crate::dns::global_dns_resolver;
 use crate::ppv2_client::BoxedStream;
+use crate::proxy::{
+    ForwardKind, MediaCacheControl, RequestGuards, build_rewritten_response_headers,
+    collect_connection_headers, is_hop_by_hop_header, is_upstream_stripped_forwarded_header,
+};
 use crate::rewrite::RewriteEngine;
 use anyhow::{Context, Result, anyhow, bail};
 use axum::body::Body;
@@ -20,6 +24,11 @@ use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 use url::Url;
 
+/// Keeps the accepted socket counted during graceful shutdown after Hyper
+/// hands the upgraded connection to the tunnel task.
+#[derive(Clone)]
+pub struct UpgradeLifetime(pub Arc<dyn Send + Sync>);
+
 pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     let has_upgrade = headers
         .get(http::header::UPGRADE)
@@ -27,28 +36,29 @@ pub fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
         .map(|v| v.eq_ignore_ascii_case("websocket"))
         .unwrap_or(false);
     let has_conn_upgrade = headers
-        .get(http::header::CONNECTION)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
             v.split(',')
                 .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
-        })
-        .unwrap_or(false);
+        });
     has_upgrade && has_conn_upgrade
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn proxy_websocket(
+pub(crate) async fn proxy_websocket(
     server_cfg: &ServerConfig,
     profile: &ProxyProfile,
     tls_config: &Arc<rustls::ClientConfig>,
     rewriter: &RewriteEngine<'_>,
     client: &ClientInfo,
-    req: Request<Body>,
+    mut req: Request<Body>,
     target_url: Url,
     host_override: Option<&str>,
     outbound_proxy_protocol: ProxyProtocol,
     strip_auth_prefix: bool,
+    kind: ForwardKind,
 ) -> Result<Response<Body>> {
     let host = target_url
         .host_str()
@@ -69,7 +79,11 @@ pub async fn proxy_websocket(
             tls_config,
             &host,
             port,
-            host_override,
+            if profile.web.preserve_host {
+                profile.upstream.upstream_matrix_host_header.as_deref()
+            } else {
+                host_override
+            },
             use_tls,
             outbound_proxy_protocol,
             if outbound_proxy_protocol.is_enabled() {
@@ -108,17 +122,15 @@ pub async fn proxy_websocket(
     };
 
     let mut out_headers = HeaderMap::new();
+    let dynamic = collect_connection_headers(req.headers());
     for (name, value) in req.headers() {
         if name == http::header::HOST
-            || matches!(
-                name.as_str(),
-                "forwarded"
-                    | "x-forwarded-for"
-                    | "x-real-ip"
-                    | "x-forwarded-host"
-                    | "x-forwarded-proto"
-                    | "x-forwarded-port"
-            )
+            || name == http::header::CONTENT_LENGTH
+            || is_hop_by_hop_header(name)
+            || is_upstream_stripped_forwarded_header(name)
+            || dynamic
+                .as_ref()
+                .is_some_and(|set| set.contains(name.as_str()))
         {
             continue;
         }
@@ -152,7 +164,9 @@ pub async fn proxy_websocket(
     let mut upstream_req = Request::builder()
         .method(req.method().clone())
         .uri(pq)
-        .header(http::header::HOST, host_header);
+        .header(http::header::HOST, host_header)
+        .header(http::header::CONNECTION, "Upgrade")
+        .header(http::header::UPGRADE, "websocket");
 
     for (name, value) in &out_headers {
         upstream_req = upstream_req.header(name.clone(), value.clone());
@@ -162,30 +176,44 @@ pub async fn proxy_websocket(
         .body(Empty::<bytes::Bytes>::new())
         .context("failed to build upstream websocket request")?;
 
-    let mut upstream_resp = sender
-        .send_request(upstream_req)
-        .await
-        .context("failed to send upstream websocket upgrade request")?;
+    // Bound only the HTTP upgrade exchange, never the established tunnel.
+    let secs = match profile.upstream.request_timeout_secs {
+        0 => profile.upstream.connect_timeout_secs.max(1),
+        n => n,
+    };
+    let mut upstream_resp =
+        tokio::time::timeout(Duration::from_secs(secs), sender.send_request(upstream_req))
+            .await
+            .context("upstream websocket handshake timed out")?
+            .context("failed to send upstream websocket upgrade request")?;
 
     let status = upstream_resp.status();
-    let resp_headers = upstream_resp.headers().clone();
-
+    let builder = build_rewritten_response_headers(
+        status,
+        upstream_resp.headers(),
+        rewriter,
+        rewriter.public,
+        req.headers(),
+        kind,
+        false,
+        MediaCacheControl::PassThrough,
+        None,
+    );
     if status != StatusCode::SWITCHING_PROTOCOLS {
-        let mut builder = Response::builder().status(status);
-        for (name, val) in &resp_headers {
-            if name != http::header::TRANSFER_ENCODING {
-                builder = builder.header(name.clone(), val.clone());
-            }
-        }
         return builder
-            .body(Body::empty())
+            .body(Body::new(upstream_resp.into_body()))
             .context("failed to construct non-upgrade websocket response");
     }
-
+    if !is_websocket_upgrade(upstream_resp.headers()) {
+        bail!("invalid upstream websocket upgrade headers");
+    }
+    let guards = req.extensions_mut().remove::<Arc<RequestGuards>>();
+    let lifetime = req.extensions_mut().remove::<UpgradeLifetime>();
     let client_upgrade = hyper::upgrade::on(req);
     let upstream_upgrade = hyper::upgrade::on(&mut upstream_resp);
 
     tokio::spawn(async move {
+        let _guards = (guards, lifetime);
         let (client_res, upstream_res) = tokio::join!(client_upgrade, upstream_upgrade);
         match (client_res, upstream_res) {
             (Ok(client_upgraded), Ok(upstream_upgraded)) => {
@@ -202,19 +230,13 @@ pub async fn proxy_websocket(
         }
     });
 
-    let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
-    for (name, val) in &resp_headers {
-        if !is_dropped_upgrade_resp_header(name) {
-            builder = builder.header(name.clone(), val.clone());
-        }
-    }
-    builder
+    let mut response = builder
+        .header(http::header::CONNECTION, "Upgrade")
+        .header(http::header::UPGRADE, "websocket")
         .body(Body::empty())
-        .context("failed to build 101 switching protocols response")
-}
-
-fn is_dropped_upgrade_resp_header(name: &HeaderName) -> bool {
-    name == http::header::TRANSFER_ENCODING || name == http::header::CONTENT_LENGTH
+        .context("failed to build 101 switching protocols response")?;
+    response.headers_mut().remove(http::header::CONTENT_LENGTH);
+    Ok(response)
 }
 
 #[allow(clippy::too_many_arguments)]

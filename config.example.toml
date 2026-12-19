@@ -1,5 +1,5 @@
 # =============================================================================
-# matrix-proxy v2.5.0 — Clean Configuration Reference (Matrix + Generic HTTPS Web)
+# matrix-proxy v2.6.0 — Clean Configuration Reference (Matrix + Generic HTTPS Web)
 # =============================================================================
 # THREE SIMPLE LAYERS (Highest -> Lowest Precedence):
 #   1. `[[proxies]]` / `[[web_proxies]]` — Per-node config (ALWAYS wins over `[defaults]` & `[server]`)
@@ -60,7 +60,7 @@ rate_limit_burst = 200
 header_read_timeout_secs = 15
 max_rewrite_body_bytes = 4194304    # 4 MiB max buffer for Auth HTML/JSON rewriting
 pool_max_idle_per_host = 16         # HTTP/2 multiplexes 100+ streams/conn; 16 keeps idle TLS RAM tiny
-pool_idle_timeout_secs = 50         # Strictly < typical 60s upstream HAProxy/Nginx keep-alive
+pool_idle_timeout_secs = 50         # Below a 60s upstream keep-alive
 proxy_protocol_pool_max_entries = 512
 tcp_keepalive_secs = 30
 tcp_nodelay = true
@@ -152,7 +152,7 @@ danger_accept_invalid_certs = false
 # - Room & member/hero avatars are preloaded proactively (plaintext even in E2EE rooms)
 # - Unencrypted room images/stickers & video thumbnails are preloaded from `/sync`, Sliding Sync & room timelines
 # - Fetching a `/thumbnail/...` automatically pre-warms `/download/...` in the background
-# - All media (including E2EE encrypted blobs) benefits from L1/L2 edge caching & immutable Cache-Control
+# - Authenticated media uses private, no-store downstream even on an internal L1/L2 hit.
 media_cache = true
 media_preload = false
 media_preload_concurrency = 4
@@ -263,7 +263,7 @@ upstream_rewrite_origins = ["https://public-origin.example.net"]
 
 # =============================================================================
 # 4. GENERIC HTTPS / HTTP WEB PROXY NODES (`[[web_proxies]]`)
-# Zero-buffer synchronous streaming for ANY HTTPS/HTTP/WebSocket/SSE/gRPC origin
+# Zero-buffer synchronous streaming for ANY HTTPS/HTTP/WebSocket/SSE/WebDAV origin
 # sharing the exact same port (Host-based virtual routing) or dedicated ports.
 # Zero Matrix discovery/CORS/media-cache overhead!
 # =============================================================================

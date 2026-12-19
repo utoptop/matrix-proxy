@@ -35,6 +35,21 @@ pub struct CachingDnsResolver {
     in_flight: Mutex<AHashMap<String, Arc<Notify>>>,
 }
 
+// The lookup owner may be dropped at any await point (connect timeout, client
+// disconnect, runtime shutdown). Only that owner may remove the pending entry.
+struct PendingLookup {
+    resolver: Arc<CachingDnsResolver>,
+    key: String,
+}
+
+impl Drop for PendingLookup {
+    fn drop(&mut self) {
+        if let Some(notify) = self.resolver.in_flight.lock().remove(&self.key) {
+            notify.notify_waiters();
+        }
+    }
+}
+
 impl Default for CachingDnsResolver {
     fn default() -> Self {
         Self::new()
@@ -82,19 +97,25 @@ impl CachingDnsResolver {
         let waiter = {
             let mut inflight = self.in_flight.lock();
             if let Some(existing) = inflight.get(&key) {
-                Some(Arc::clone(existing))
+                Some(Arc::clone(existing).notified_owned())
             } else {
                 inflight.insert(key.clone(), Arc::new(Notify::new()));
                 None
             }
         };
 
-        if let Some(notify) = waiter {
-            let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+        let _owner = if let Some(wait) = waiter {
+            let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
             if let Some(entry) = self.cache.read().get(&key) {
                 return Ok(Arc::clone(&entry.ips));
             }
-        }
+            None
+        } else {
+            Some(PendingLookup {
+                resolver: Arc::clone(self),
+                key: key.clone(),
+            })
+        };
 
         match self.lookup_and_store(&key).await {
             Ok(ips) => Ok(ips),
@@ -117,31 +138,22 @@ impl CachingDnsResolver {
             }
             inflight.insert(key.clone(), Arc::new(Notify::new()));
         }
-        let this = Arc::clone(self);
+        let owner = PendingLookup {
+            resolver: Arc::clone(self),
+            key,
+        };
         tokio::spawn(async move {
-            let _ = this.lookup_and_store(&key).await;
+            let _ = owner.resolver.lookup_and_store(&owner.key).await;
         });
     }
 
     async fn lookup_and_store(&self, key: &str) -> Result<Arc<[IpAddr]>> {
-        let lookup_res = tokio::net::lookup_host((key, 0u16)).await;
-        let finish = || {
-            if let Some(n) = self.in_flight.lock().remove(key) {
-                n.notify_waiters();
-            }
-        };
-
-        let raw_addrs = match lookup_res {
-            Ok(iter) => iter,
-            Err(err) => {
-                finish();
-                return Err(err).with_context(|| format!("DNS resolution failed for '{key}'"));
-            }
-        };
+        let raw_addrs = tokio::net::lookup_host((key, 0u16))
+            .await
+            .with_context(|| format!("DNS resolution failed for '{key}'"))?;
 
         let ordered = interleave_dual_stack(raw_addrs.map(|sa| sa.ip()));
         if ordered.is_empty() {
-            finish();
             return Err(anyhow!("DNS returned no IP addresses for '{key}'"));
         }
 
@@ -163,7 +175,6 @@ impl CachingDnsResolver {
                 },
             );
         }
-        finish();
         Ok(ips)
     }
 
@@ -434,6 +445,27 @@ fn interleave_dual_stack(ips: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn cancelled_lookup_wakes_even_unpolled_waiters() {
+        let resolver = Arc::new(CachingDnsResolver::new());
+        let key = "localhost".to_owned();
+        let notify = Arc::new(Notify::new());
+        resolver
+            .in_flight
+            .lock()
+            .insert(key.clone(), Arc::clone(&notify));
+        let owner = PendingLookup {
+            resolver: resolver.clone(),
+            key: key.clone(),
+        };
+        let waiter = notify.notified_owned();
+        drop(owner);
+        assert!(resolver.in_flight.lock().is_empty());
+        tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn interleave_dual_stack_alternates_v4_and_v6_and_deduplicates() {

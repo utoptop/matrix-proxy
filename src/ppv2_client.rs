@@ -85,6 +85,8 @@ struct H2Entry {
     last_used: Instant,
 }
 
+type H1Pool = Mutex<AHashMap<PoolKey, Vec<H1Entry>>>;
+
 struct H1Entry {
     sender: hyper::client::conn::http1::SendRequest<Body>,
     last_used: Instant,
@@ -111,7 +113,7 @@ pub struct Ppv2Client {
     tcp_nodelay: bool,
     max_entries: usize,
     h2_pool: Mutex<AHashMap<PoolKey, H2Entry>>,
-    h1_pool: Mutex<AHashMap<PoolKey, Vec<H1Entry>>>,
+    h1_pool: Arc<H1Pool>,
     /// Per-key singleflight coalescing map preventing cold-start TLS/H2 handshake stampedes.
     in_flight: Arc<Mutex<AHashMap<PoolKey, Arc<Notify>>>>,
     last_sweep: Mutex<Instant>,
@@ -167,7 +169,7 @@ impl Ppv2Client {
             tcp_nodelay: server.tcp_nodelay,
             max_entries: server.proxy_protocol_pool_max_entries.max(32),
             h2_pool: Mutex::new(AHashMap::with_capacity(8)),
-            h1_pool: Mutex::new(AHashMap::with_capacity(4)),
+            h1_pool: Arc::new(Mutex::new(AHashMap::with_capacity(4))),
             in_flight: Arc::new(Mutex::new(AHashMap::with_capacity(8))),
             last_sweep: Mutex::new(Instant::now()),
             metrics,
@@ -187,7 +189,9 @@ impl Ppv2Client {
         proto: ProxyProtocol,
         client_addr: Option<SocketAddr>,
     ) -> Result<Response<Incoming>> {
-        let mut outbound = if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        let mut outbound = if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
+            && hyper::body::Body::is_end_stream(&body)
+        {
             OutboundBody::Empty
         } else {
             OutboundBody::Streaming(Some(body))
@@ -195,6 +199,7 @@ impl Ppv2Client {
         self.send_request_with_replay(
             method,
             target_url,
+            host_override,
             host_override,
             headers,
             &mut outbound,
@@ -213,6 +218,7 @@ impl Ppv2Client {
         method: Method,
         target_url: &Url,
         host_override: Option<&str>,
+        tls_host_override: Option<&str>,
         headers: HeaderMap,
         body: &mut OutboundBody,
         proto: ProxyProtocol,
@@ -227,7 +233,7 @@ impl Ppv2Client {
             .ok_or_else(|| anyhow!("missing upstream port in {target_url}"))?;
         let use_tls = target_url.scheme().eq_ignore_ascii_case("https");
         let tls_sni = if use_tls {
-            effective_tls_sni(&host, host_override)
+            effective_tls_sni(&host, tls_host_override)
         } else {
             String::new()
         };
@@ -296,7 +302,7 @@ impl Ppv2Client {
 
                 let req =
                     build_hyper_req(&method, &pq, &host_hdr, &headers, body.into_hyper_body())?;
-                match sender.send_request(req).await {
+                match sender.send_request(h2_request(&key.scheme, req)?).await {
                     Ok(resp) => Ok(resp),
                     Err(err) if can_replay_body => {
                         self.evict_h2(&key);
@@ -347,9 +353,7 @@ impl Ppv2Client {
                     build_hyper_req(&method, &pq, &host_hdr, &headers, body.into_hyper_body())?;
                 match sender.send_request(req).await {
                     Ok(resp) => {
-                        if !sender.is_closed() && sender.is_ready() {
-                            self.return_h1(key, sender);
-                        }
+                        self.return_h1(key, sender);
                         Ok(resp)
                     }
                     Err(err) if can_replay_body => {
@@ -389,7 +393,7 @@ impl Ppv2Client {
                     .await
                     .context("fresh upstream H2 sender not ready")?;
                 sender
-                    .send_request(req)
+                    .send_request(h2_request(&key.scheme, req)?)
                     .await
                     .context("fresh upstream H2 request failed")
             }
@@ -402,9 +406,7 @@ impl Ppv2Client {
                     .send_request(req)
                     .await
                     .context("fresh upstream H1 request failed")?;
-                if !sender.is_closed() && sender.is_ready() {
-                    self.return_h1(key.clone(), sender);
-                }
+                self.return_h1(key.clone(), sender);
                 Ok(resp)
             }
         }
@@ -534,7 +536,7 @@ impl Ppv2Client {
         let (waiter, leader_guard) = {
             let mut inflight = self.in_flight.lock();
             if let Some(existing) = inflight.get(key) {
-                (Some(Arc::clone(existing)), None)
+                (Some(Arc::clone(existing).notified_owned()), None)
             } else {
                 let notify = Arc::new(Notify::new());
                 inflight.insert(key.clone(), Arc::clone(&notify));
@@ -549,8 +551,8 @@ impl Ppv2Client {
             }
         };
 
-        if let Some(notify) = waiter {
-            let _ = tokio::time::timeout(self.connect_timeout, notify.notified()).await;
+        if let Some(wait) = waiter {
+            let _ = tokio::time::timeout(self.connect_timeout, wait).await;
             if let Some(conn) = self.try_checkout_pooled(key) {
                 return Ok((conn, true));
             }
@@ -595,8 +597,6 @@ impl Ppv2Client {
             h2_builder
                 .timer(TokioTimer::new())
                 .adaptive_window(true)
-                .initial_stream_window_size(256 * 1024)
-                .initial_connection_window_size(1024 * 1024)
                 .max_frame_size(32 * 1024)
                 .keep_alive_interval(Duration::from_secs(20))
                 .keep_alive_timeout(Duration::from_secs(20))
@@ -767,17 +767,51 @@ impl Ppv2Client {
         );
     }
 
-    fn return_h1(&self, key: PoolKey, sender: hyper::client::conn::http1::SendRequest<Body>) {
-        let mut pool = self.h1_pool.lock();
+    fn return_h1(&self, key: PoolKey, mut sender: hyper::client::conn::http1::SendRequest<Body>) {
+        if sender.is_closed() {
+            return;
+        }
+        if sender.is_ready() {
+            Self::store_h1(
+                &self.h1_pool,
+                self.max_entries,
+                self.idle_timeout,
+                key,
+                sender,
+            );
+            return;
+        }
+        // H1 becomes reusable only after the response body drains. Never
+        // block delivery of the response waiting for that same body.
+        let pool = Arc::downgrade(&self.h1_pool);
+        let max = self.max_entries;
+        let idle = self.idle_timeout;
+        tokio::spawn(async move {
+            if sender.ready().await.is_ok()
+                && let Some(pool) = pool.upgrade()
+            {
+                Self::store_h1(&pool, max, idle, key, sender);
+            }
+        });
+    }
+
+    fn store_h1(
+        pool: &H1Pool,
+        max_entries: usize,
+        idle_timeout: Duration,
+        key: PoolKey,
+        sender: hyper::client::conn::http1::SendRequest<Body>,
+    ) {
+        let mut pool = pool.lock();
         let now = Instant::now();
-        if pool.len() >= self.max_entries {
+        if pool.len() >= max_entries {
             pool.retain(|_, vec| {
                 vec.retain(|e| {
-                    !e.sender.is_closed() && now.duration_since(e.last_used) < self.idle_timeout
+                    !e.sender.is_closed() && now.duration_since(e.last_used) < idle_timeout
                 });
                 !vec.is_empty()
             });
-            if pool.len() >= self.max_entries
+            if pool.len() >= max_entries
                 && let Some(oldest_key) = pool
                     .iter()
                     .filter_map(|(k, vec)| vec.iter().map(|e| e.last_used).min().map(|t| (k, t)))
@@ -795,6 +829,28 @@ impl Ppv2Client {
             });
         }
     }
+}
+
+// HTTP/2 uses :scheme and :authority from the URI. Use the configured
+// HTTP virtual host independently of the TCP address and TLS server name.
+fn h2_request(scheme: &str, mut req: Request<Body>) -> Result<Request<Body>> {
+    let host = req
+        .headers_mut()
+        .remove(http::header::HOST)
+        .context("missing HTTP/2 authority")?;
+    req.headers_mut().remove(http::header::TRANSFER_ENCODING);
+    *req.uri_mut() = http::Uri::builder()
+        .scheme(scheme)
+        .authority(host.to_str()?)
+        .path_and_query(
+            req.uri()
+                .path_and_query()
+                .context("missing request path")?
+                .clone(),
+        )
+        .build()?;
+    *req.version_mut() = http::Version::HTTP_2;
+    Ok(req)
 }
 
 fn build_hyper_req(
@@ -896,6 +952,28 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
+
+    #[test]
+    fn h2_maps_authority_and_preserves_escaped_path() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        let h1 = build_hyper_req(
+            &Method::GET,
+            "/a%2Fb?q=%20",
+            "files.test:9443",
+            &headers,
+            Body::empty(),
+        )
+        .unwrap();
+        let req = h2_request("https", h1).unwrap();
+        assert_eq!(req.uri(), "https://files.test:9443/a%2Fb?q=%20");
+        assert_eq!(req.version(), http::Version::HTTP_2);
+        assert!(!req.headers().contains_key(http::header::HOST));
+        assert!(!req.headers().contains_key(http::header::TRANSFER_ENCODING));
+    }
 
     #[test]
     fn maybe_gunzip_bounded_blocks_decompression_bombs() {

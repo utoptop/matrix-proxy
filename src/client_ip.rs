@@ -174,7 +174,7 @@ impl ClientInfo {
                 let xff = match &self.trusted_xff_chain {
                     Some(chain) => {
                         let peer_str = self.peer_addr.ip().to_string();
-                        if chain.ends_with(&peer_str) {
+                        if chain.rsplit(',').next().map(str::trim) == Some(peer_str.as_str()) {
                             chain.clone()
                         } else {
                             format!("{chain}, {peer_str}")

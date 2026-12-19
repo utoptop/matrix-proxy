@@ -1,6 +1,6 @@
 # matrix-proxy
 
-A high-performance, multi-tenant reverse proxy for **Matrix Client-Server** and **Matrix Auth (MAS / OIDC)** written in Rust.
+A high-performance, multi-tenant reverse proxy for **Matrix Client-Server**, **Matrix Auth (MAS / OIDC)**, and **HTTPS / WebDAV** services written in Rust.
 
 Designed for environments where direct connectivity to upstream Matrix homeservers or separate authentication servers is restricted — whether deployed behind a public domain (`https://proxy.example.com`) or directly over a private overlay network such as **Tailscale / WireGuard (`http://<tailscale-ip>:<port>`) with zero domains or TLS certificates required**. Users simply enter one `matrix_proxy_public_url` in any Matrix client (Element X, Element Web, Cinny, FluffyChat, etc.), and `matrix-proxy` transparently handles service discovery, direct MatrixRTC (`mrtc` / LiveKit JWT) delegation, OAuth 2.0 / OIDC login & token flows, long-polling `/sync`, Sliding Sync, and streaming media transfers.
 
@@ -29,13 +29,13 @@ Designed for environments where direct connectivity to upstream Matrix homeserve
    - **Anti-spoofing allowlist (`server.trusted_proxies`)**: Only trusts incoming forwarded headers and inbound PROXY Protocol frames when the physical TCP peer belongs to configured trusted CIDRs.
    - **Standard HTTP headers (`client_ip_mode = "replace" | "append" | "off"`)**: Injects clean `X-Forwarded-For`, `X-Real-IP`, and RFC 7239 `Forwarded` headers upstream.
    - **Standard PROXY Protocol v1 & v2 (`"off" | "v1" | "v2"`)**: Vendor-neutral inbound (`inbound_proxy_protocol`) and per-target outbound (`upstream_matrix_proxy_protocol`, `upstream_auth_proxy_protocol`) support compatible with **Nginx (`proxy_protocol`)**, **HAProxy (`accept-proxy`/`send-proxy-v2`)**, **Envoy**, **Traefik**, **Caddy**, and **AWS NLB**.
-   - Maintains a bounded `(upstream, protocol, client_ip)`-isolated TLS 1.3 + HTTP/2 multiplexed connection pool (zero cross-client IP leakage) with **cold-dial singleflight coalescing**, **automatic single retry on stale idle connections**, high-BDP HTTP/2 flow-control windows (`1 MiB` stream / `4 MiB` connection), and WebSocket PROXY Protocol support.
+   - Maintains a bounded `(upstream, protocol, client_ip)`-isolated TLS 1.3 + HTTP/2 multiplexed connection pool (zero cross-client IP leakage) with **cold-dial singleflight coalescing**, **automatic single retry on stale idle connections**, adaptive HTTP/2 flow control, and WebSocket PROXY Protocol support.
 
 5. **Ultra-Lean High-Speed Kernel: Zero-THP `mimalloc`, Async DNS + TLS 1.3 Resumption, Wait-Free `ArcSwap`, Sharded `O(1)` Media Cache & 404 Negative Cache**
-   - **Minimal-latency pure-forwarding kernel**: Built-in **in-process async TTL DNS cache** with Stale-While-Revalidate (SWR) and **Happy Eyeballs (RFC 8305)** dual-stack fast TCP racing, **shared TLS 1.3 session ticket resumption** (`ClientSessionMemoryCache`) across `reqwest`, `Ppv2Client`, and WebSocket clients, **startup upstream H2+TLS connection pre-warming**, **15s/8s HTTP/2 PING keepalive + Linux `TCP_USER_TIMEOUT=15s`** for instant dead-link recovery on long-polling `/sync` & Sliding Sync, `1 MiB` stream / `4 MiB` connection H2 windows (`32 KiB` frames), wait-free `ArcSwap` hot-path snapshots, and zero-clone header streaming.
-   - **Zero-THP ultra-low memory**: Uses `mimalloc` (`no_thp` + `MIMALLOC_ALLOW_THP=0`, `MIMALLOC_PURGE_DELAY=10`, `MIMALLOC_ARENA_EAGER_COMMIT=0`), disabling Linux 2 MiB Transparent Huge Pages (`prctl(PR_SET_THP_DISABLE)`) and eliminating glibc multi-arena RSS retention on small 1 GB VPSes.
-   - **16-shard `O(1)` two-tier bounded LRU media cache + 404 negative cache (`[server.media_cache]`)**: Strictly caps hot L1 RAM (`ram_max_mb`, populated exclusively by real client requests so background preloads never evict hot items) and optional persistent L2 SSD/disk (`disk_max_mb`, compact inline binary keys & MIME enums, atomic single-file storage with direct disk seeking for HTTP `Range` / `206 Partial Content` and `ETag` / `304 Not Modified`), plus 16-shard singleflight miss coalescing, **5-minute bounded 404 negative caching (`NEG-404`)** to stop client retry loops for deleted/missing media from hammering upstream homeservers, zero-delay streaming tee on misses, and `Cache-Control: public, max-age=31536000, immutable` (`X-Matrix-Proxy-Cache: HIT-RAM | HIT-DISK | NEG-404 | MISS`).
-   - **Matrix v1.11+ Authenticated Media safe**: Tracks verified Bearer tokens strictly as SHA-256 digests (`auth_cache_ttl_secs`, immediately revoked on upstream `401`) so authenticated media endpoints (`/_matrix/client/v1/media/...`, MSC3916) are never served to unauthenticated or revoked callers.
+   - **Minimal-latency pure-forwarding kernel**: Built-in **in-process async TTL DNS cache** with Stale-While-Revalidate (SWR) and **Happy Eyeballs (RFC 8305)** dual-stack fast TCP racing, **shared TLS 1.3 session ticket resumption** (`ClientSessionMemoryCache`) across `reqwest`, `Ppv2Client`, and WebSocket clients, **startup upstream H2+TLS connection pre-warming**, **20s HTTP/2 PING interval and timeout** with a 30s Linux TCP user timeout for unacknowledged data, adaptive H2 windows (`32 KiB` frames), wait-free `ArcSwap` hot-path snapshots, and zero-clone header streaming.
+   - **Zero-THP ultra-low memory**: Uses `mimalloc` (`no_thp` + `MIMALLOC_ALLOW_THP=0`, `MIMALLOC_PURGE_DELAY=0`, `MIMALLOC_ARENA_EAGER_COMMIT=0`), disabling Linux 2 MiB Transparent Huge Pages (`prctl(PR_SET_THP_DISABLE)`) and eliminating glibc multi-arena RSS retention on small 1 GB VPSes.
+   - **16-shard `O(1)` two-tier bounded LRU media cache + 404 negative cache (`[server.media_cache]`)**: Strictly caps hot L1 RAM (`ram_max_mb`, populated exclusively by real client requests so background preloads never evict hot items) and optional persistent L2 SSD/disk (`disk_max_mb`, compact inline binary keys & MIME enums, atomic single-file storage with direct disk seeking for HTTP `Range` / `206 Partial Content` and `ETag` / `304 Not Modified`), plus 16-shard singleflight miss coalescing, **30-second bounded 404 negative caching (`NEG-404`)** to stop client retry loops for deleted/missing media from hammering upstream homeservers, zero-delay streaming tee on misses, and `X-Matrix-Proxy-Cache` diagnostics.
+   - **Authenticated media** uses a separate cache namespace from public media. A successful authenticated sync, keys query, whoami or protected media request establishes a short-lived bearer-token verification record scoped to the profile and upstream origin. Only the digest is stored. A 401 or a successful logout invalidates that token. Revocations elsewhere may take up to `auth_cache_ttl_secs` to be observed. Authenticated objects are sent downstream with `private, no-store`. Keep the optional media cache disabled for per-object access checks on every request.
    - **Zero-DOM streaming background media preloader (`media_preload = true`)**: Streams `/sync`, Sliding Sync (`MSC3575` / `MSC4186`), `/rooms/*/messages`, `/rooms/*/state`, `/rooms/*/members`, and `/profile/*` responses (plain, `gzip`, `deflate`, `br`, and `zstd`) through a fixed **32 KiB** sliding window (zero `serde_json::Value` DOM allocation!) to warm room & member avatars (plaintext even in E2EE rooms, normalizing default `animated=false` query params and adapting to client avatar dimensions), unencrypted room images/stickers, and video thumbnails directly onto L2 disk — plus **content thumbnail-triggered full-image prefetch** (`media_preload_on_thumbnail = true`, skipping avatar-sized thumbnails). *(In E2EE rooms, encrypted message payloads cannot be inspected by the proxy; avatars are preloaded proactively while encrypted media blobs are accelerated by edge L1/L2 caching on repeat/multi-device views.)*
 
 6. **Zero-Downtime Hot Reload, Caching, Graceful Draining & Observability**
@@ -95,6 +95,31 @@ docker run -d --name matrix-proxy \
   -e OUTBOUND_PROXY="socks5h://127.0.0.1:1080" \
   utoptop/matrix-proxy:1.0
 ```
+
+### Option 4: HTTPS cloud storage and WebDAV
+
+A Web profile streams uploads, downloads and SSE without Matrix discovery or media caching. The following profile mounts the upstream `/dav` path at the public root.
+
+```toml
+[[web_proxies]]
+name = "files"
+public_url = "https://files.example.com"
+upstream_url = "https://cloud.example.org/dav"
+outbound_proxy = "direct"
+request_timeout_secs = 0
+```
+
+A `MOVE /old.txt` with `Destination: https://files.example.com/new.txt` goes to `/dav/old.txt` with `Destination: https://cloud.example.org/dav/new.txt`. The same rule applies to `COPY`. Foreign destinations pass through unchanged. Range requests, If-Range validators, ETags and 206 responses pass through to the Web origin. See [the HTTPS configuration](config.https-web.example.toml).
+
+For large uploads, set the request size and buffering limits on the front proxy too. With Nginx, choose an appropriate `client_max_body_size` and set `proxy_request_buffering off` on the cloud storage location.
+
+### Upgrading to 2.6.0
+
+- `max_concurrent_requests` includes active downloads, SSE streams and WebSocket tunnels until completion or disconnect. Size it for simultaneous open streams. Health checks remain available at the limit.
+- `upstream_host_header = "preserve"` keeps the incoming HTTP Host independent of the destination and TLS name. The standard HTTPS client uses HTTP/1.1 for this option. For IP origins with a DNS certificate, configure the certificate name as a fixed `upstream_host_header`.
+- Custom request and response headers may no longer override framing and connection headers. Run `matrix-proxy --check-config` before deploying.
+- The proxy only adds credentialed Auth CORS headers for its public Matrix and Auth origins. Configure other allowed browser origins at the Auth server.
+- Existing media cache objects will warm again under separate keys. Web and Matrix writes are never replayed by the proxy after submission. A read-only Matrix Sliding Sync or keys query POST of up to 64 KiB can be retried once before a response arrives. Interrupted transfers require a client retry or Range request.
 
 ## Reverse Proxy Integration Examples
 
@@ -190,10 +215,20 @@ Legacy flat `[server].*` and `[upstream]`/`[routing]`/`[discovery]` sections rem
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked
 
 # Native multi-arch build & push (local ARM64 Mac + remote AMD64 utop -> unified manifest)
 ./scripts/build-multiarch.sh
+```
+
+The script uses a native multi-node Buildx builder (`BUILDER=hybrid`) and Docker contexts `ARM_CONTEXT=desktop-linux` and `AMD_CONTEXT=utop`. The remote context uses SSH over Tailscale. Sign in to Docker Hub on the initiating machine. The script reads the Cargo version, publishes its index, checks both architectures, runs both example configs and a local health probe per node, then promotes the same digest to `latest` and `1.0`. Set `PUBLISH_TAGS=""` to publish only the version. The standalone `scripts/build-utop.sh` defaults to the architecture-specific tag. GHCR publication runs through the repository workflow.
+
+If the builder cannot reliably reach crates.io, supply the locked sources as a temporary BuildKit context. Only the binary, CA bundle and configuration examples are copied to the runtime image.
+
+```bash
+deps=$(mktemp -d)
+cargo vendor --locked --versioned-dirs "$deps/vendor" > "$deps/config.toml"
+CARGO_VENDOR_DIR="$deps/vendor" ./scripts/build-multiarch.sh
 ```
 
 ## License

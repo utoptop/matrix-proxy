@@ -191,6 +191,10 @@ pub fn infer_public_url(client: &ClientInfo, headers: &HeaderMap) -> Url {
 pub fn is_safe_host_header(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 255
+        && !host.contains([',', ';', '%', '"'])
+        && host
+            .parse::<http::uri::Authority>()
+            .is_ok_and(|a| !a.host().is_empty() && (a.host() == host || a.port_u16().is_some()))
         && !host
             .bytes()
             .any(|b| b <= 0x20 || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'<' | b'>'))
@@ -693,6 +697,38 @@ impl<'a> RewriteEngine<'a> {
         list
     }
 
+    /// Map same-origin WebDAV COPY/MOVE destinations with the same base path
+    /// and virtual host as the source request. Never remap a foreign origin.
+    pub fn webdav_destination(
+        &self,
+        value: &str,
+        host_override: Option<&str>,
+    ) -> Option<http::HeaderValue> {
+        let url = Url::parse(value).ok()?;
+        if url.origin() != self.public.matrix_base.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let dst = build_upstream_target_url(
+            &self.upstreams.matrix_url,
+            &url[url::Position::BeforePath..],
+        );
+        let value = if let Some(host) = host_override {
+            format!(
+                "{}://{}{}",
+                dst.scheme(),
+                host,
+                &dst[url::Position::BeforePath..]
+            )
+        } else {
+            dst.into()
+        };
+        http::HeaderValue::from_str(&value).ok()
+    }
+
     pub fn rewrite_request_origin_header(
         &self,
         header_val: &str,
@@ -794,7 +830,9 @@ fn raw_has_trailing_root_slash(raw: &str) -> bool {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if s.get(..prefix.len())
+        .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
+    {
         Some(&s[prefix.len()..])
     } else {
         None

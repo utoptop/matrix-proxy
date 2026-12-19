@@ -19,7 +19,7 @@ use matrix_proxy::ppv2_client::configure_tcp_socket;
 use matrix_proxy::proxy::{
     ListenerState, LiveListener, ReloadFn, ReloadReport, build_live_listener_router,
 };
-use matrix_proxy::ws::build_client_tls_config;
+use matrix_proxy::ws::{UpgradeLifetime, build_client_tls_config};
 use parking_lot::RwLock;
 use rustls::pki_types::{PrivateKeyDer, ServerName};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -201,7 +201,6 @@ impl ReloadCoordinator {
 
     fn resolve_media_cache(&self, runtime: &RuntimeConfig) -> Option<Arc<MediaCache>> {
         if !runtime.server.media_cache.enabled {
-            *self.media_cache.write() = None;
             return None;
         }
         {
@@ -212,12 +211,10 @@ impl ReloadCoordinator {
                 return Some(Arc::clone(existing));
             }
         }
-        let fresh = MediaCache::new(
+        Some(MediaCache::new(
             runtime.server.media_cache.clone(),
             Arc::clone(&self.metrics),
-        );
-        *self.media_cache.write() = Some(Arc::clone(&fresh));
-        Some(fresh)
+        ))
     }
 
     fn make_reload_fn(self: &Arc<Self>) -> Option<ReloadFn> {
@@ -239,6 +236,10 @@ impl ReloadCoordinator {
         *self.watched_tls.write() = runtime.tls_watched_paths();
 
         let prepared = self.prepare_listeners(&runtime).await?;
+        // Publish the new cache only after validation and, on reload, all binds succeed.
+        *self.media_cache.write() = prepared
+            .first()
+            .and_then(|(_, state, _)| state.media_cache.clone());
         let reload_fn = self.make_reload_fn();
 
         let mut map = self.listeners.lock().await;
@@ -306,6 +307,10 @@ impl ReloadCoordinator {
         }
 
         // Stage 3: Commit — swap existing listeners atomically, spawn new ones, stop removed ones.
+        // Publish the new cache only after validation and, on reload, all binds succeed.
+        *self.media_cache.write() = prepared
+            .first()
+            .and_then(|(_, state, _)| state.media_cache.clone());
         let reload_fn = self.make_reload_fn();
         let mut added_listeners = Vec::new();
         let mut all_listener_strs = Vec::with_capacity(prepared.len());
@@ -676,25 +681,24 @@ type FileContentSnapshot = Vec<(PathBuf, Option<Vec<u8>>)>;
 /// Fast local metadata snapshot without waking Tokio's blocking thread pool every 2 seconds
 /// (avoids spawning idle OS threads and per-thread mimalloc heaps on small VPSes).
 async fn snapshot_metadata_async(paths: Vec<PathBuf>) -> FileMetaSnapshot {
-    paths
-        .into_iter()
-        .map(|p| {
-            let meta = std::fs::metadata(&p)
-                .ok()
-                .map(|m| (m.modified().ok(), m.len()));
-            (p, meta)
-        })
-        .collect()
+    let mut snapshot = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+        snapshot.push((path, meta));
+    }
+    snapshot
 }
 
 async fn snapshot_contents_async(paths: Vec<PathBuf>) -> FileContentSnapshot {
-    paths
-        .into_iter()
-        .map(|p| {
-            let bytes = std::fs::read(&p).ok();
-            (p, bytes)
-        })
-        .collect()
+    let mut snapshot = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = tokio::fs::read(&path).await.ok();
+        snapshot.push((path, bytes));
+    }
+    snapshot
 }
 
 async fn run_file_watcher(
@@ -833,7 +837,7 @@ async fn serve_listener(
                 let mut conn_shutdown = shutdown.clone();
 
                 tokio::spawn(async move {
-                    let _conn_guard = conn_guard;
+                    let conn_guard = Arc::new(conn_guard);
                     let ppv2_client = if cfg.inbound_proxy_protocol.is_enabled() {
                         // Anti-spoofing guard: only accept inbound PROXY Protocol from trusted_proxies.
                         let physical_ip = canonical_ip(physical_peer.ip());
@@ -873,8 +877,11 @@ async fn serve_listener(
                     let effective_peer = ppv2_client.unwrap_or(physical_peer);
 
                     let service = TowerToHyperService::new(tower::service_fn(
-                        move |req: http::Request<Incoming>| {
+                        move |mut req: http::Request<Incoming>| {
                             let app = app.clone();
+                            if req.headers().contains_key(http::header::UPGRADE) {
+                                req.extensions_mut().insert(UpgradeLifetime(conn_guard.clone()));
+                            }
                             async move {
                                 let mut req = req.map(Body::new);
                                 req.extensions_mut().insert(inbound);
@@ -893,8 +900,6 @@ async fn serve_listener(
                         .http2()
                         .timer(TokioTimer::new())
                         .adaptive_window(true)
-                        .initial_stream_window_size(256 * 1024)
-                        .initial_connection_window_size(1024 * 1024)
                         .max_frame_size(32 * 1024)
                         .max_concurrent_streams(512)
                         .keep_alive_interval(Duration::from_secs(20))

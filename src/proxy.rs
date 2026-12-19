@@ -9,12 +9,12 @@ use crate::dns::{ScopedDnsResolver, global_dns_resolver};
 use crate::media_cache::{
     CacheKey, CompactMeta, IMMUTABLE_MEDIA_CACHE_CONTROL, InFlightGuard, InFlightOutcome,
     MAX_PRELOAD_SCAN_RAW_BYTES, MAX_THUMBNAIL_FALLBACK_BYTES, MediaCache, MediaCacheTeeStream,
-    MediaPreloader, MediaRouteInfo, NO_STORE_CACHE_CONTROL, PreloadScanTeeStream,
-    build_compact_meta_from_headers, cache_key_for_download, extract_bearer_token,
-    is_cacheable_media_headers, is_fallback_image_headers, is_preload_scan_path,
-    parse_matrix_media_route,
+    MediaPreloader, MediaRouteInfo, NO_STORE_CACHE_CONTROL, PRIVATE_MEDIA_CACHE_CONTROL,
+    PreloadScanTeeStream, allows_media_storage, build_compact_meta_from_headers,
+    cache_key_for_download, extract_bearer_token, is_cacheable_media_headers,
+    is_fallback_image_headers, is_preload_scan_path, parse_matrix_media_route,
 };
-use crate::metrics::ProxyMetrics;
+use crate::metrics::{ActiveRequestGuard, ProxyMetrics};
 use crate::ppv2_client::{MAX_METADATA_BODY_BYTES, OutboundBody, Ppv2Client, maybe_gunzip};
 use crate::rewrite::{PublicContext, RewriteEngine, build_upstream_target_url};
 use crate::root_page::build_matrix_root_response;
@@ -34,6 +34,7 @@ use axum::routing::any;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
+use hyper::body::Body as HttpBody;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -109,6 +110,7 @@ struct SharedClientKey {
     outbound_no_proxy: Vec<String>,
     ip_version: UpstreamIpVersion,
     pinned_sni_hosts: Vec<(String, IpAddr)>,
+    preserve_host: bool,
     connect_timeout_secs: u64,
     request_timeout_secs: u64,
     danger_accept_invalid_certs: bool,
@@ -146,6 +148,7 @@ impl ClientPoolRegistry {
             outbound_no_proxy: profile.upstream.outbound_no_proxy.clone(),
             ip_version: profile.upstream.upstream_ip_version,
             pinned_sni_hosts: pinned_sni_hosts.clone(),
+            preserve_host: profile.web.preserve_host,
             connect_timeout_secs: profile.upstream.connect_timeout_secs,
             request_timeout_secs: profile.upstream.request_timeout_secs,
             danger_accept_invalid_certs: profile.upstream.danger_accept_invalid_certs,
@@ -556,9 +559,15 @@ impl ListenerState {
                             if let Some(h) = host_ov {
                                 req = req.header(reqwest::header::HOST, h);
                             }
-                            if let Ok(resp) = req.send().await {
-                                // Drain tiny `/versions` body so Hyper returns the H2/H1 conn to pool.
-                                let _ = resp.bytes().await;
+                            if let Ok(mut resp) = req.send().await {
+                                // Drain normal probes for reuse without buffering unbounded data.
+                                let mut remaining = MAX_METADATA_BODY_BYTES;
+                                while let Ok(Some(chunk)) = resp.chunk().await {
+                                    let Some(next) = remaining.checked_sub(chunk.len()) else {
+                                        break;
+                                    };
+                                    remaining = next;
+                                }
                             }
                         });
                     }
@@ -666,10 +675,15 @@ fn build_http_client(
     } else {
         reqwest::redirect::Policy::none()
     };
-    let tls_cfg = build_client_tls_config_owned(
-        profile.upstream.danger_accept_invalid_certs,
-        &[b"h2".as_slice(), b"http/1.1".as_slice()],
-    )?;
+    // reqwest derives H2 :authority from its URL. Preserve dynamic Host over
+    // H1 without letting it change the connection target or TLS identity.
+    let alpn: &[&[u8]] = if profile.web.preserve_host {
+        &[b"http/1.1"]
+    } else {
+        &[b"h2", b"http/1.1"]
+    };
+    let tls_cfg =
+        build_client_tls_config_owned(profile.upstream.danger_accept_invalid_certs, alpn)?;
     let dns_resolver = Arc::new(ScopedDnsResolver::new(
         global_dns_resolver(),
         profile.upstream.upstream_ip_version,
@@ -686,8 +700,6 @@ fn build_http_client(
         .pool_idle_timeout(Duration::from_secs(server.pool_idle_timeout_secs))
         .tcp_nodelay(server.tcp_nodelay)
         .http2_adaptive_window(true)
-        .http2_initial_stream_window_size(256 * 1024)
-        .http2_initial_connection_window_size(1024 * 1024)
         .http2_max_frame_size(32 * 1024)
         .http2_keep_alive_interval(Duration::from_secs(20))
         .http2_keep_alive_timeout(Duration::from_secs(20))
@@ -735,9 +747,44 @@ fn build_http_client(
         .context("failed to build reqwest HTTP client")
 }
 
+// Keep the permit and active-request gauge through the final frame, client
+// cancellation, or WebSocket tunnel teardown.
+pub(crate) struct RequestGuards {
+    _request: ActiveRequestGuard,
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+struct TrackedBody {
+    body: Body,
+    guards: Option<Arc<RequestGuards>>,
+}
+
+impl HttpBody for TrackedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, std::task::Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream()
+        {
+            self.guards.take();
+        }
+        frame
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 async fn handle_request(
     State(live): State<Arc<LiveListener>>,
-    req: Request<Body>,
+    mut req: Request<Body>,
 ) -> Response<Body> {
     let state = live.current();
     let method = req.method().clone();
@@ -761,10 +808,25 @@ async fn handle_request(
         }
     }
 
-    let _req_guard = live.metrics.track_request();
+    // Normalize HTTP/2 :authority for vhosts, public URLs and auth routing.
+    if let Some(authority) = req.uri().authority() {
+        let Ok(host) = HeaderValue::from_str(authority.as_str()) else {
+            return plain_error(StatusCode::BAD_REQUEST, "Invalid authority");
+        };
+        if !crate::rewrite::is_safe_host_header(authority.as_str())
+            || req
+                .headers()
+                .get(http::header::HOST)
+                .is_some_and(|h| !h.as_bytes().eq_ignore_ascii_case(host.as_bytes()))
+        {
+            return plain_error(StatusCode::BAD_REQUEST, "Invalid or conflicting authority");
+        }
+        req.headers_mut().insert(http::header::HOST, host);
+    }
+    let request_guard = live.metrics.track_request();
 
     // 2. Global/per-listener concurrency guard (backpressure against flood/OOM).
-    let _permit = if let Some(sem) = &state.concurrency {
+    let permit = if let Some(sem) = &state.concurrency {
         match Arc::clone(sem).try_acquire_owned() {
             Ok(p) => Some(p),
             Err(_) => {
@@ -938,7 +1000,6 @@ async fn handle_request(
         client_ip = %client.client_ip,
         method = %method,
         path = %req.uri().path(),
-        target = ?target,
         "routing request"
     );
 
@@ -982,7 +1043,14 @@ async fn handle_request(
         }
     };
 
-    match target {
+    let guards = Arc::new(RequestGuards {
+        _request: request_guard,
+        _permit: permit,
+    });
+    if is_websocket_upgrade(req.headers()) {
+        req.extensions_mut().insert(Arc::clone(&guards));
+    }
+    let response = match target {
         RouteTarget::ProxyHealth | RouteTarget::MatrixRootPage => unreachable!(),
 
         RouteTarget::ProxyInfo => {
@@ -1047,7 +1115,7 @@ async fn handle_request(
             }
             let target_url =
                 build_upstream_target_url(&upstreams.matrix_url, &upstream_path_and_query);
-            return forward_request(
+            forward_request(
                 &state,
                 &inst,
                 &public,
@@ -1058,7 +1126,7 @@ async fn handle_request(
                 ForwardKind::Matrix,
                 false,
             )
-            .await;
+            .await
         }
 
         RouteTarget::Auth {
@@ -1066,7 +1134,12 @@ async fn handle_request(
             stripped_prefix,
         } => {
             if method == Method::OPTIONS {
-                return cors_preflight_response(req.headers(), true);
+                let trusted_origin = req
+                    .headers()
+                    .get(http::header::ORIGIN)
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(|o| o == public.auth_origin() || o == public.matrix_origin());
+                return cors_preflight_response(req.headers(), trusted_origin);
             }
             let auth_base = upstreams.effective_auth_url();
             let target_url = build_upstream_target_url(auth_base, &upstream_path_and_query);
@@ -1104,6 +1177,16 @@ async fn handle_request(
             )
             .await
         }
+    };
+    if response.body().is_end_stream() {
+        response
+    } else {
+        response.map(|body| {
+            Body::new(TrackedBody {
+                body,
+                guards: Some(guards),
+            })
+        })
     }
 }
 
@@ -1602,7 +1685,7 @@ async fn fetch_metadata_json(
             .map(|n| (n as usize).min(MAX_METADATA_BODY_BYTES))
             .unwrap_or(2048),
     );
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         if bytes.len().saturating_add(chunk.len()) > MAX_METADATA_BODY_BYTES {
             anyhow::bail!(
                 "metadata response from {url} exceeds {MAX_METADATA_BODY_BYTES}-byte safety cap"
@@ -1614,7 +1697,7 @@ async fn fetch_metadata_json(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ForwardKind {
+pub(crate) enum ForwardKind {
     Matrix,
     Auth,
     Web,
@@ -1653,6 +1736,11 @@ async fn forward_request(
         }
     };
     let host_override = host_override_owned.as_deref();
+    let tls_host_override = if inst.profile.web.preserve_host {
+        inst.profile.upstream.upstream_matrix_host_header.as_deref()
+    } else {
+        host_override
+    };
 
     if is_websocket_upgrade(req.headers()) {
         return match proxy_websocket(
@@ -1666,6 +1754,7 @@ async fn forward_request(
             host_override,
             outbound_pp,
             strip_auth_prefix,
+            kind,
         )
         .await
         {
@@ -1678,7 +1767,11 @@ async fn forward_request(
                 warn!(profile = %inst.profile.name, error = %format!("{err:#}"), "websocket proxy error");
                 upstream_error_response(
                     kind,
-                    StatusCode::BAD_GATEWAY,
+                    if err.is::<tokio::time::error::Elapsed>() {
+                        StatusCode::GATEWAY_TIMEOUT
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    },
                     "WebSocket upstream connection failed",
                 )
             }
@@ -1688,17 +1781,37 @@ async fn forward_request(
     let (parts, body) = req.into_parts();
     let is_auth = kind == ForwardKind::Auth;
     let is_full_auth_mode = inst.profile.discovery.auth_proxy_mode == AuthProxyMode::Full;
-    let should_maybe_rewrite_body =
-        is_auth && inst.profile.discovery.rewrite_auth_body && is_full_auth_mode;
+    let should_maybe_rewrite_body = is_auth
+        && parts.method != Method::HEAD
+        && !parts.headers.contains_key(http::header::RANGE)
+        && inst.profile.discovery.rewrite_auth_body
+        && is_full_auth_mode;
     let restrict_uia_encoding =
         kind == ForwardKind::Matrix && is_full_auth_mode && is_uia_matrix_path(target_url.path());
 
-    let bearer_token = if kind == ForwardKind::Matrix {
+    let dynamic_req_hop = collect_connection_headers(&parts.headers);
+    let query_auth = kind == ForwardKind::Matrix
+        && target_url.query().is_some_and(|q| {
+            (q.contains("access_token") || q.contains('%'))
+                && target_url.query_pairs().any(|(k, _)| k == "access_token")
+        });
+    let bearer_token = if kind == ForwardKind::Matrix
+        && !dynamic_req_hop
+            .as_ref()
+            .is_some_and(|set| set.contains("authorization"))
+        && parts
+            .headers
+            .get_all(http::header::AUTHORIZATION)
+            .iter()
+            .count()
+            == 1
+        && !query_auth
+    {
         extract_bearer_token(&parts.headers).map(ToString::to_string)
     } else {
         None
     };
-    let media_route = if kind == ForwardKind::Matrix {
+    let media_route = if kind == ForwardKind::Matrix && !query_auth {
         parse_matrix_media_route(&parts.method, &target_url)
     } else {
         None
@@ -1717,9 +1830,9 @@ async fn forward_request(
             cache.observe_avatar_thumb_size(&inst.profile.name, spec);
         }
         let key = route.cache_key(&inst.profile.name, &upstreams.matrix_origin);
-        let caller_verified = bearer_token
-            .as_deref()
-            .is_some_and(|t| cache.is_token_verified(&inst.profile.name, t));
+        let caller_verified = bearer_token.as_deref().is_some_and(|t| {
+            cache.is_token_verified(&inst.profile.name, &upstreams.matrix_origin, t)
+        });
 
         if !route.requires_auth() || caller_verified {
             if let Some(hit) = cache.lookup(&key, caller_verified) {
@@ -1783,8 +1896,8 @@ async fn forward_request(
                 InFlightOutcome::Leader(guard) => {
                     in_flight_guard = Some(guard);
                 }
-                InFlightOutcome::Waiter(notify) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), notify.notified()).await;
+                InFlightOutcome::Waiter(wait) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
                     if !route.requires_auth() || caller_verified {
                         if let Some(hit) = cache.lookup(&key, caller_verified) {
                             let is_ram = hit.is_ram();
@@ -1841,8 +1954,6 @@ async fn forward_request(
         media_cache_key = Some(key);
     }
 
-    // Collect dynamic hop-by-hop headers declared via RFC 9110 `Connection: ...` (zero alloc when absent).
-    let dynamic_req_hop = collect_connection_headers(&parts.headers);
     let mut out_headers = HeaderMap::with_capacity(parts.headers.len() + 3);
 
     for (name, value) in &parts.headers {
@@ -1858,6 +1969,15 @@ async fn forward_request(
         if (should_maybe_rewrite_body || restrict_uia_encoding)
             && name == http::header::ACCEPT_ENCODING
         {
+            continue;
+        }
+        if kind == ForwardKind::Web
+            && name == "destination"
+            && matches!(parts.method.as_str(), "COPY" | "MOVE")
+            && let Ok(destination) = value.to_str()
+            && let Some(rewritten) = rewriter.webdav_destination(destination, host_override)
+        {
+            out_headers.append(name.clone(), rewritten);
             continue;
         }
         if (name == http::header::ORIGIN || name == http::header::REFERER)
@@ -1905,7 +2025,8 @@ async fn forward_request(
         }
     }
 
-    let has_body = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
+    let has_body = !body.is_end_stream()
+        || !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS)
         || parts
             .headers
             .get(http::header::CONTENT_LENGTH)
@@ -1914,6 +2035,18 @@ async fn forward_request(
             .map(|n| n > 0)
             .unwrap_or(false)
         || parts.headers.contains_key(http::header::TRANSFER_ENCODING);
+
+    // With no explicit length, Hyper H1 otherwise assumes a bodyless GET/HEAD.
+    // The H2 transport removes this hop-by-hop framing field before sending.
+    if has_body
+        && matches!(parts.method, Method::GET | Method::HEAD)
+        && !out_headers.contains_key(http::header::CONTENT_LENGTH)
+    {
+        out_headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+    }
 
     let req_method = parts.method.clone();
     let mut outbound_body = match prepare_outbound_body(
@@ -1928,7 +2061,7 @@ async fn forward_request(
     {
         Ok(b) => b,
         Err(err) => {
-            debug!(profile = %inst.profile.name, target_url = %target_url, error = %err, "client closed before completing request body");
+            debug!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %err, "client closed before completing request body");
             return upstream_error_response(
                 kind,
                 StatusCode::BAD_REQUEST,
@@ -1963,6 +2096,7 @@ async fn forward_request(
             parts.method,
             &target_url,
             host_override,
+            tls_host_override,
             out_headers,
             &mut outbound_body,
             outbound_pp,
@@ -1981,7 +2115,7 @@ async fn forward_request(
                         .metrics
                         .upstream_errors_total
                         .fetch_add(1, Ordering::Relaxed);
-                    warn!(profile = %inst.profile.name, target_url = %target_url, "PPv2 upstream request timed out");
+                    warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), "PPv2 upstream request timed out");
                     return upstream_error_response(
                         kind,
                         StatusCode::GATEWAY_TIMEOUT,
@@ -2000,7 +2134,7 @@ async fn forward_request(
                     .metrics
                     .upstream_errors_total
                     .fetch_add(1, Ordering::Relaxed);
-                warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{err:#}"), "PPv2 upstream request failed");
+                warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %format!("{err:#}"), "PPv2 upstream request failed");
                 return upstream_error_response(
                     kind,
                     StatusCode::BAD_GATEWAY,
@@ -2047,7 +2181,7 @@ async fn forward_request(
 
     let reqwest_url = reqwest_url_for_sni(
         &target_url,
-        host_override,
+        tls_host_override,
         inst.profile.upstream.outbound_proxy.is_some(),
     );
     let build_reqwest = |body_opt: Option<reqwest::Body>| {
@@ -2075,14 +2209,15 @@ async fn forward_request(
                 .metrics
                 .upstream_retries_total
                 .fetch_add(1, Ordering::Relaxed);
+            let is_connect = err.is_connect();
             debug!(
                 profile = %inst.profile.name,
-                target_url = %target_url,
-                is_connect = err.is_connect(),
-                error = %format!("{err:#}"),
+                upstream = %target_url.origin().ascii_serialization(),
+                is_connect,
+                error = %err.without_url(),
                 "upstream transport failed on replayable request; retrying once"
             );
-            if err.is_connect() {
+            if is_connect {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             match build_reqwest(outbound_body.into_reqwest_body())
@@ -2096,14 +2231,14 @@ async fn forward_request(
                         .upstream_errors_total
                         .fetch_add(1, Ordering::Relaxed);
                     if retry_err.is_timeout() {
-                        warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{retry_err:#}"), "upstream request timed out after retry");
+                        warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %retry_err.without_url(), "upstream request timed out after retry");
                         return upstream_error_response(
                             kind,
                             StatusCode::GATEWAY_TIMEOUT,
                             "Upstream server timed out",
                         );
                     }
-                    warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{retry_err:#}"), "upstream request failed after retry");
+                    warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %retry_err.without_url(), "upstream request failed after retry");
                     return upstream_error_response(
                         kind,
                         StatusCode::BAD_GATEWAY,
@@ -2118,14 +2253,14 @@ async fn forward_request(
                 .upstream_errors_total
                 .fetch_add(1, Ordering::Relaxed);
             if err.is_timeout() {
-                warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{err:#}"), "upstream request timed out");
+                warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %err.without_url(), "upstream request timed out");
                 return upstream_error_response(
                     kind,
                     StatusCode::GATEWAY_TIMEOUT,
                     "Upstream server timed out",
                 );
             }
-            warn!(profile = %inst.profile.name, target_url = %target_url, error = %format!("{err:#}"), "upstream request failed");
+            warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %err.without_url(), "upstream request failed");
             return upstream_error_response(
                 kind,
                 StatusCode::BAD_GATEWAY,
@@ -2199,9 +2334,9 @@ enum ResponseStreamHook {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MediaCacheControl {
+pub(crate) enum MediaCacheControl {
     PassThrough,
-    Immutable,
+    Immutable(bool),
     NoStore,
 }
 
@@ -2218,6 +2353,7 @@ async fn serve_negative_or_thumbnail_fallback(
 ) -> Response<Body> {
     if route.is_thumbnail && profile.media.thumbnail_404_fallback {
         let dl_key = cache_key_for_download(
+            route.requires_auth(),
             &profile.name,
             upstream_origin,
             &route.server_name,
@@ -2278,8 +2414,11 @@ async fn try_thumbnail_404_download_fallback(
     let caller_verified = ctx
         .media_cache
         .zip(ctx.bearer_token.as_deref())
-        .is_some_and(|(c, t)| c.is_token_verified(&ctx.inst.profile.name, t));
+        .is_some_and(|(c, t)| {
+            c.is_token_verified(&ctx.inst.profile.name, ctx.upstream_matrix_origin, t)
+        });
     let dl_key = cache_key_for_download(
+        route.requires_auth(),
         &ctx.inst.profile.name,
         ctx.upstream_matrix_origin,
         &route.server_name,
@@ -2441,8 +2580,13 @@ fn build_thumbnail_fallback_hyper_response(
     if resp_parts.status != StatusCode::OK || !is_fallback_image_headers(&resp_parts.headers) {
         return None;
     }
-    if let (Some(cache), Some(token)) = (ctx.media_cache, ctx.bearer_token.as_deref()) {
-        cache.record_verified_token(&ctx.inst.profile.name, token);
+    if ctx
+        .media_route
+        .as_ref()
+        .is_some_and(MediaRouteInfo::requires_auth)
+        && let (Some(cache), Some(token)) = (ctx.media_cache, ctx.bearer_token.as_deref())
+    {
+        cache.record_verified_token(&ctx.inst.profile.name, ctx.upstream_matrix_origin, token);
     }
 
     let out_builder = build_rewritten_response_headers(
@@ -2453,7 +2597,7 @@ fn build_thumbnail_fallback_hyper_response(
         req_headers,
         ForwardKind::Matrix,
         false,
-        MediaCacheControl::Immutable,
+        MediaCacheControl::Immutable(requires_auth),
         Some("FALLBACK-DL"),
     );
 
@@ -2513,8 +2657,13 @@ fn build_thumbnail_fallback_reqwest_response(
     if status != StatusCode::OK || !is_fallback_image_headers(fb_resp.headers()) {
         return None;
     }
-    if let (Some(cache), Some(token)) = (ctx.media_cache, ctx.bearer_token.as_deref()) {
-        cache.record_verified_token(&ctx.inst.profile.name, token);
+    if ctx
+        .media_route
+        .as_ref()
+        .is_some_and(MediaRouteInfo::requires_auth)
+        && let (Some(cache), Some(token)) = (ctx.media_cache, ctx.bearer_token.as_deref())
+    {
+        cache.record_verified_token(&ctx.inst.profile.name, ctx.upstream_matrix_origin, token);
     }
 
     let (out_builder, tee_info) = {
@@ -2527,7 +2676,7 @@ fn build_thumbnail_fallback_reqwest_response(
             req_headers,
             ForwardKind::Matrix,
             false,
-            MediaCacheControl::Immutable,
+            MediaCacheControl::Immutable(requires_auth),
             Some("FALLBACK-DL"),
         );
         let tee_info = if !is_head && let Some(cache) = ctx.media_cache {
@@ -2593,13 +2742,44 @@ fn prepare_media_and_preload_hook(
         );
     }
 
-    // Track Bearer token validity from any Matrix Client-Server response (zero secrets stored).
+    // Public Matrix endpoints (e.g. /versions) may ignore Authorization.
+    // Only a successful request that requires authentication can verify it.
+    let protected_media = ctx
+        .media_route
+        .as_ref()
+        .is_some_and(MediaRouteInfo::requires_auth);
     if let (Some(cache), Some(token)) = (ctx.media_cache, ctx.bearer_token.as_deref()) {
-        if status.is_success() {
-            cache.record_verified_token(&ctx.inst.profile.name, token);
-        } else if status == StatusCode::UNAUTHORIZED {
-            cache.revoke_token(&ctx.inst.profile.name, token);
+        let logout = *ctx.method == Method::POST
+            && matches!(
+                ctx.target_path,
+                "/_matrix/client/v3/logout"
+                    | "/_matrix/client/r0/logout"
+                    | "/_matrix/client/v3/logout/all"
+                    | "/_matrix/client/r0/logout/all"
+            );
+        let verified = protected_media
+            || (*ctx.method == Method::GET
+                && matches!(
+                    ctx.target_path,
+                    "/_matrix/client/v3/sync"
+                        | "/_matrix/client/r0/sync"
+                        | "/_matrix/client/v3/account/whoami"
+                        | "/_matrix/client/r0/account/whoami"
+                ))
+            || is_safe_replayable_matrix_post(kind, ctx.method, ctx.target_path);
+        if status == StatusCode::UNAUTHORIZED || (status.is_success() && logout) {
+            cache.revoke_token(&ctx.inst.profile.name, ctx.upstream_matrix_origin, token);
+        } else if status.is_success() && verified {
+            cache.record_verified_token(&ctx.inst.profile.name, ctx.upstream_matrix_origin, token);
         }
+    }
+    let requires_auth = protected_media || ctx.bearer_token.is_some();
+    if ctx.media_route.is_some() && status.is_success() && !allows_media_storage(resp_headers) {
+        return (
+            MediaCacheControl::NoStore,
+            Some("BYPASS"),
+            ResponseStreamHook::None,
+        );
     }
 
     if status == StatusCode::NOT_FOUND && ctx.media_route.is_some() {
@@ -2654,7 +2834,7 @@ fn prepare_media_and_preload_hook(
                     content_len_hint as u64,
                 );
                 return (
-                    MediaCacheControl::Immutable,
+                    MediaCacheControl::Immutable(requires_auth),
                     Some("MISS"),
                     ResponseStreamHook::MediaCache {
                         cache: Arc::clone(cache),
@@ -2667,12 +2847,20 @@ fn prepare_media_and_preload_hook(
                 );
             }
             return (
-                MediaCacheControl::Immutable,
+                MediaCacheControl::Immutable(requires_auth),
                 Some("BYPASS"),
                 ResponseStreamHook::None,
             );
         }
-        return (MediaCacheControl::Immutable, None, ResponseStreamHook::None);
+        return (
+            MediaCacheControl::Immutable(requires_auth),
+            None,
+            ResponseStreamHook::None,
+        );
+    }
+
+    if ctx.media_route.is_some() && requires_auth {
+        return (MediaCacheControl::NoStore, None, ResponseStreamHook::None);
     }
 
     if !do_body_rewrite
@@ -2751,9 +2939,13 @@ fn apply_buffered_body_rewrite(
     rewriter: &RewriteEngine<'_>,
     content_encoding: &str,
     bytes: Vec<u8>,
-) -> Vec<u8> {
-    let decoded = maybe_gunzip(content_encoding, &bytes).unwrap_or(bytes);
-    match mode {
+) -> Result<Vec<u8>> {
+    let decoded = if content_encoding.is_empty() || content_encoding == "identity" {
+        bytes
+    } else {
+        maybe_gunzip(content_encoding, &bytes)?
+    };
+    Ok(match mode {
         BodyRewriteMode::None => decoded,
         BodyRewriteMode::AuthText => match String::from_utf8(decoded) {
             Ok(text) => rewriter.rewrite_auth_text_body(&text).into_bytes(),
@@ -2770,7 +2962,7 @@ fn apply_buffered_body_rewrite(
             }
             Err(_) => decoded,
         },
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2797,7 +2989,12 @@ async fn finish_hyper_response(
         should_maybe_rewrite_body,
         server_cfg.max_rewrite_body_bytes,
     );
-    let do_body_rewrite = rewrite_mode != BodyRewriteMode::None;
+    let do_body_rewrite = rewrite_mode != BodyRewriteMode::None
+        && *media_ctx.method != Method::HEAD
+        && !matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+        );
 
     let (immutable_media, cache_header, stream_hook) =
         prepare_media_and_preload_hook(kind, status, resp_headers, do_body_rewrite, media_ctx);
@@ -2818,8 +3015,15 @@ async fn finish_hyper_response(
         let orig_content_encoding = resp_headers.get(http::header::CONTENT_ENCODING).cloned();
         match read_bounded_incoming(resp_body, max_bytes).await {
             Ok(BoundedBody::Buffered(bytes)) => {
-                let out =
-                    apply_buffered_body_rewrite(rewrite_mode, rewriter, &content_encoding, bytes);
+                let Ok(out) =
+                    apply_buffered_body_rewrite(rewrite_mode, rewriter, &content_encoding, bytes)
+                else {
+                    return upstream_error_response(
+                        kind,
+                        StatusCode::BAD_GATEWAY,
+                        "Invalid upstream response encoding",
+                    );
+                };
                 out_builder
                     .header(http::header::CONTENT_LENGTH, out.len().to_string())
                     .body(Body::from(out))
@@ -2920,7 +3124,12 @@ async fn finish_reqwest_response(
             should_maybe_rewrite_body,
             server_cfg.max_rewrite_body_bytes,
         );
-        let do_body_rewrite = rewrite_mode != BodyRewriteMode::None;
+        let do_body_rewrite = rewrite_mode != BodyRewriteMode::None
+            && *media_ctx.method != Method::HEAD
+            && !matches!(
+                status,
+                StatusCode::NO_CONTENT | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
+            );
         let orig_content_encoding = if do_body_rewrite {
             resp_headers.get(http::header::CONTENT_ENCODING).cloned()
         } else {
@@ -2955,14 +3164,15 @@ async fn finish_reqwest_response(
     if do_body_rewrite {
         match read_bounded_reqwest(upstream_resp, max_bytes).await {
             Ok(BoundedBody::Buffered(bytes)) => {
-                // `rewrite_client` auto-decompresses Auth responses, while `stream_client` preserves
-                // upstream Content-Encoding on Matrix UIA `401`/`403` responses (decoded here via `maybe_gunzip`).
-                let effective_enc = if rewrite_mode == BodyRewriteMode::MatrixUiaJson {
-                    content_encoding.as_str()
-                } else {
-                    ""
+                let Ok(out) =
+                    apply_buffered_body_rewrite(rewrite_mode, rewriter, &content_encoding, bytes)
+                else {
+                    return upstream_error_response(
+                        kind,
+                        StatusCode::BAD_GATEWAY,
+                        "Invalid upstream response encoding",
+                    );
                 };
-                let out = apply_buffered_body_rewrite(rewrite_mode, rewriter, effective_enc, bytes);
                 out_builder
                     .header(http::header::CONTENT_LENGTH, out.len().to_string())
                     .body(Body::from(out))
@@ -2971,9 +3181,7 @@ async fn finish_reqwest_response(
                     })
             }
             Ok(BoundedBody::Overflowed(body)) => {
-                let out_builder = if rewrite_mode == BodyRewriteMode::MatrixUiaJson
-                    && let Some(ce) = orig_content_encoding
-                {
+                let out_builder = if let Some(ce) = orig_content_encoding {
                     out_builder.header(http::header::CONTENT_ENCODING, ce)
                 } else {
                     out_builder
@@ -3092,7 +3300,7 @@ fn check_body_rewrite(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_rewritten_response_headers(
+pub(crate) fn build_rewritten_response_headers(
     status: StatusCode,
     resp_headers: &HeaderMap,
     rewriter: &RewriteEngine<'_>,
@@ -3135,11 +3343,20 @@ fn build_rewritten_response_headers(
             continue;
         }
         if do_body_rewrite
-            && (name == http::header::CONTENT_LENGTH || name == http::header::CONTENT_ENCODING)
+            && matches!(
+                name.as_str(),
+                "content-length"
+                    | "content-encoding"
+                    | "etag"
+                    | "digest"
+                    | "content-digest"
+                    | "content-md5"
+                    | "accept-ranges"
+            )
         {
             continue;
         }
-        if media_cache_ctrl == MediaCacheControl::Immutable
+        if matches!(media_cache_ctrl, MediaCacheControl::Immutable(_))
             && (name == http::header::CACHE_CONTROL
                 || name == http::header::ACCEPT_RANGES
                 || name.as_str().eq_ignore_ascii_case("x-matrix-proxy-cache"))
@@ -3220,8 +3437,7 @@ fn build_rewritten_response_headers(
         && !has_acao
         && let Some(origin) = req_headers.get(http::header::ORIGIN)
         && let Ok(origin_str) = origin.to_str()
-        && origin_str != public.auth_origin()
-        && origin_str != public.matrix_origin()
+        && (origin_str == public.auth_origin() || origin_str == public.matrix_origin())
     {
         out_builder = out_builder
             .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone())
@@ -3230,9 +3446,16 @@ fn build_rewritten_response_headers(
     }
 
     match media_cache_ctrl {
-        MediaCacheControl::Immutable => {
+        MediaCacheControl::Immutable(requires_auth) => {
             out_builder = out_builder
-                .header(http::header::CACHE_CONTROL, IMMUTABLE_MEDIA_CACHE_CONTROL)
+                .header(
+                    http::header::CACHE_CONTROL,
+                    if requires_auth {
+                        PRIVATE_MEDIA_CACHE_CONTROL
+                    } else {
+                        IMMUTABLE_MEDIA_CACHE_CONTROL
+                    },
+                )
                 .header(http::header::ACCEPT_RANGES, "bytes");
         }
         MediaCacheControl::NoStore => {
@@ -3257,7 +3480,7 @@ async fn read_bounded_reqwest(
     max_bytes: usize,
 ) -> Result<BoundedBody> {
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             let prefix = Bytes::from(buf);
             let rest = resp.bytes_stream();
@@ -3290,7 +3513,7 @@ async fn read_bounded_incoming(
 }
 
 /// Zero-allocation fast path when no custom `Connection` header tokens exist (99.9%+ of H2 traffic).
-fn collect_connection_headers(headers: &HeaderMap) -> Option<AHashSet<String>> {
+pub(crate) fn collect_connection_headers(headers: &HeaderMap) -> Option<AHashSet<String>> {
     if !headers.contains_key(http::header::CONNECTION) {
         return None;
     }
@@ -3321,11 +3544,12 @@ fn is_rewritable_auth_content_type(ct: &str) -> bool {
         || ct.starts_with("text/css")
 }
 
-fn is_hop_by_hop_header(name: &HeaderName) -> bool {
+pub(crate) fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "connection"
             | "keep-alive"
+            | "proxy-connection"
             | "proxy-authenticate"
             | "proxy-authorization"
             | "te"
@@ -3335,7 +3559,7 @@ fn is_hop_by_hop_header(name: &HeaderName) -> bool {
     )
 }
 
-fn is_upstream_stripped_forwarded_header(name: &HeaderName) -> bool {
+pub(crate) fn is_upstream_stripped_forwarded_header(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
         "forwarded"
@@ -3344,6 +3568,8 @@ fn is_upstream_stripped_forwarded_header(name: &HeaderName) -> bool {
             | "x-forwarded-host"
             | "x-forwarded-proto"
             | "x-forwarded-port"
+            | "cf-connecting-ip"
+            | "true-client-ip"
     )
 }
 
