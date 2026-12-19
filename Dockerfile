@@ -17,16 +17,19 @@ RUN echo "Builder ${BUILDARCH}, target ${TARGETARCH}" \
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
+# A checkout may predate a cached Cargo fingerprint. Keep the compiled
+# dependencies but always rebuild the local crate on a new source layer.
 RUN --mount=type=bind,from=cargo-vendor,target=/vendor \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,id=matrix-proxy-target-${TARGETARCH},target=/app/target \
+    --mount=type=cache,id=matrix-proxy-target-${TARGETARCH},target=/app/target,sharing=locked \
     set -eu; \
     if [ -n "$(ls -A /vendor)" ]; then \
       mkdir -p .cargo; \
       printf '%s\n' '[source.crates-io]' 'replace-with = "vendored"' '[source.vendored]' 'directory = "/vendor"' > .cargo/config.toml; \
       export CARGO_NET_OFFLINE=true; \
     fi; \
+    cargo clean --locked --release --package matrix-proxy; \
     if [ -n "${CARGO_BUILD_JOBS:-}" ]; then \
       cargo build --release --locked --bin matrix-proxy -j "${CARGO_BUILD_JOBS}"; \
     else \
