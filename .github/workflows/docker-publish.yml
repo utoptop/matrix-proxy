@@ -1,22 +1,39 @@
-name: Build & Publish Multi-Arch Container Image (GHCR)
+name: Test & Dispatch Multi-Arch Container Image
 
 on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
   pull_request:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Publish mode (release pushes production tags; trial pushes temporary tag)
+        type: choice
+        default: release
+        required: true
+        options:
+          - release
+          - trial
+      registry:
+        description: Target registry
+        type: choice
+        default: all
+        required: true
+        options:
+          - all
+          - docker.io
+          - ghcr.io
+          - none
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  REGISTRY: ghcr.io
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -43,115 +60,32 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
-  build-arch:
-    name: Build Native ${{ matrix.platform }}
+  dispatch-native-build:
+    name: Dispatch Native Dual-Arch Build (Mac + utop)
     needs: test
-    if: github.event_name != 'pull_request'
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            arch: amd64
-            runner: ubuntu-latest
-          - platform: linux/arm64
-            arch: arm64
-            runner: ubuntu-24.04-arm
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}
-
-      - name: Build and push by digest (${{ matrix.platform }})
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.REGISTRY }}/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
-
-      - name: Export digest
-        run: |
-          mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
-
-      - name: Upload digest artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: digests-${{ matrix.arch }}
-          path: /tmp/digests/*
-          if-no-files-found: error
-          retention-days: 1
-
-  merge-manifest:
-    name: Merge Multi-Arch Manifest (GHCR)
-    needs: build-arch
-    if: github.event_name != 'pull_request'
+    if: github.repository == 'utoptop/matrix-proxy' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+    timeout-minutes: 5
     steps:
-      - name: Download architecture digests
-        uses: actions/download-artifact@v4
-        with:
-          path: /tmp/digests
-          pattern: digests-*
-          merge-multiple: true
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Compute release tags
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ github.repository }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=1.0,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
-
-      - name: Create and push unified multi-arch manifest list
-        working-directory: /tmp/digests
+      - name: Trigger native Mac + utop multi-arch build
+        env:
+          DISPATCH_TOKEN: ${{ secrets.NATIVE_IMAGES_DISPATCH_TOKEN }}
+          TARGET_REPO: "matrix-proxy"
+          TARGET_SHA: "${{ github.sha }}"
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_REGISTRY: ${{ inputs.registry }}
         run: |
-          IMAGE_NAME="$(echo "${{ env.REGISTRY }}/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')"
-          TAGS_ARGS=()
-          while IFS= read -r tag; do
-            [[ -n "${tag}" ]] && TAGS_ARGS+=(-t "${tag}")
-          done <<< "${{ steps.meta.outputs.tags }}"
-          docker buildx imagetools create "${TAGS_ARGS[@]}" \
-            $(printf "${IMAGE_NAME}@sha256:%s " *)
-          docker buildx imagetools inspect "${IMAGE_NAME}:latest" || true
+          set -euo pipefail
+          if [ -z "$DISPATCH_TOKEN" ]; then
+            echo "::error::Missing repository secret NATIVE_IMAGES_DISPATCH_TOKEN. Run scripts/setup-credentials.sh from utoptop/native-images."
+            exit 1
+          fi
+          mode="${INPUT_MODE:-release}"
+          registry="${INPUT_REGISTRY:-all}"
+          curl --fail-with-body -sS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $DISPATCH_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/utoptop/native-images/dispatches" \
+            -d "{\"event_type\":\"native-build\",\"client_payload\":{\"repo\":\"$TARGET_REPO\",\"sha\":\"$TARGET_SHA\",\"mode\":\"$mode\",\"registry\":\"$registry\"}}"
+          echo "Dispatched native dual-arch $mode build ($registry) for $TARGET_REPO @ $TARGET_SHA"
