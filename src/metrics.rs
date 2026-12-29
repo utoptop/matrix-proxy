@@ -5,6 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// Lock-free runtime metrics and hot-reload metadata (minimal ~1ns overhead per request).
 #[derive(Debug)]
 pub struct ProxyMetrics {
+    pub(crate) upstream: UpstreamMetrics,
     started_at: Instant,
     pub requests_total: AtomicU64,
     pub requests_active: AtomicU64,
@@ -40,6 +41,7 @@ impl Default for ProxyMetrics {
 impl ProxyMetrics {
     pub fn new() -> Self {
         Self {
+            upstream: UpstreamMetrics::default(),
             started_at: Instant::now(),
             requests_total: AtomicU64::new(0),
             requests_active: AtomicU64::new(0),
@@ -95,7 +97,7 @@ impl ProxyMetrics {
     }
 
     pub fn render_prometheus(&self, listeners: usize, profiles: usize) -> String {
-        format!(
+        let mut text = format!(
             concat!(
                 "# HELP matrix_proxy_uptime_seconds Process uptime in seconds.\n",
                 "# TYPE matrix_proxy_uptime_seconds gauge\n",
@@ -198,7 +200,9 @@ impl ProxyMetrics {
             self.media_preload_completed_total.load(Ordering::Relaxed),
             self.media_preload_skipped_total.load(Ordering::Relaxed),
             self.media_preload_errors_total.load(Ordering::Relaxed),
-        )
+        );
+        self.upstream.render(&mut text);
+        text
     }
 }
 
@@ -217,4 +221,83 @@ fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+use std::fmt::Write;
+use std::time::Duration;
+const BOUNDS_MS: [u64; 12] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000, 30000, 60000];
+#[derive(Debug, Default)]
+pub(crate) struct Histogram {
+    buckets: [AtomicU64; 13],
+    micros: AtomicU64,
+}
+impl Histogram {
+    pub fn observe(&self, d: Duration) {
+        let micros = d.as_micros() as u64;
+        let i = BOUNDS_MS.partition_point(|b| *b * 1000 < micros);
+        self.buckets[i].fetch_add(1, Ordering::Relaxed);
+        self.micros.fetch_add(micros, Ordering::Relaxed);
+    }
+    fn render(&self, out: &mut String, key: &str) {
+        let name = format!("matrix_proxy_upstream_{key}_seconds");
+        let _ = writeln!(out, "# TYPE {name} histogram");
+        let mut n = 0;
+        for (i, bucket) in self.buckets.iter().enumerate() {
+            n += bucket.load(Ordering::Relaxed);
+            let bound = BOUNDS_MS
+                .get(i)
+                .map_or_else(|| "+Inf".to_owned(), |v| (*v as f64 / 1000.).to_string());
+            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {n}");
+        }
+        let _ = writeln!(
+            out,
+            "{name}_count {n}\n{name}_sum {}",
+            self.micros.load(Ordering::Relaxed) as f64 / 1e6
+        );
+    }
+}
+#[derive(Debug, Default)]
+pub(crate) struct UpstreamMetrics {
+    pub ttfb: [Histogram; 3],
+    pub queue: Histogram,
+    pub reconnect: Histogram,
+    pub header_timeouts: AtomicU64,
+    pub idle_timeouts: AtomicU64,
+    pub bytes_sent: AtomicU64,
+    pub bytes_received: AtomicU64,
+    pub pp_new: AtomicU64,
+    pub pp_reuse: AtomicU64,
+    pub pp_connect: Histogram,
+    pub connect: Histogram,
+    pub dns: Histogram,
+}
+impl UpstreamMetrics {
+    fn render(&self, out: &mut String) {
+        for (name, h) in ["api_ttfb", "sync_ttfb", "bulk_ttfb"]
+            .iter()
+            .zip(&self.ttfb)
+        {
+            h.render(out, name);
+        }
+        self.connect.render(out, "connect_duration");
+        self.dns.render(out, "dns_duration");
+        self.queue.render(out, "queue_duration");
+        self.reconnect.render(out, "reconnect_duration");
+        self.pp_connect
+            .render(out, "proxy_protocol_connect_duration");
+        for (name, counter) in [
+            ("upstream_header_timeouts", &self.header_timeouts),
+            ("upstream_body_idle_timeouts", &self.idle_timeouts),
+            ("bytes_sent", &self.bytes_sent),
+            ("bytes_received", &self.bytes_received),
+            ("proxy_protocol_connections", &self.pp_new),
+            ("proxy_protocol_reuse", &self.pp_reuse),
+        ] {
+            let _ = writeln!(
+                out,
+                "# TYPE matrix_proxy_{name}_total counter\nmatrix_proxy_{name}_total {}",
+                counter.load(Ordering::Relaxed)
+            );
+        }
+    }
 }

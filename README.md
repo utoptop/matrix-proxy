@@ -47,7 +47,7 @@ Designed for environments where direct connectivity to upstream Matrix homeserve
 ## Quick Start (Docker — Multi-Arch `linux/amd64` + `linux/arm64`)
 
 Prebuilt native multi-arch (`linux/amd64` + `linux/arm64`) images are published to both **Docker Hub** and **GitHub Container Registry (GHCR)**:
-- Docker Hub: `utoptop/matrix-proxy:1.0` / `utoptop/matrix-proxy:latest`
+- Docker Hub: `utoptop/matrix-proxy:2.7.0` / `utoptop/matrix-proxy:latest`
 - GitHub Container Registry: `ghcr.io/utoptop/matrix-proxy:latest` / `ghcr.io/utoptop/matrix-proxy:1.0`
 
 ### Option 1: Docker Compose + TOML Config (Recommended)
@@ -112,6 +112,50 @@ request_timeout_secs = 0
 A `MOVE /old.txt` with `Destination: https://files.example.com/new.txt` goes to `/dav/old.txt` with `Destination: https://cloud.example.org/dav/new.txt`. The same rule applies to `COPY`. Foreign destinations pass through unchanged. Range requests, If-Range validators, ETags and 206 responses pass through to the Web origin. See [the HTTPS configuration](config.https-web.example.toml).
 
 For large uploads, set the request size and buffering limits on the front proxy too. With Nginx, choose an appropriate `client_max_body_size` and set `proxy_request_buffering off` on the cloud storage location.
+
+### Upgrading to 2.7.0
+
+Existing TOML and environment-only setups require no edits. New options live in
+`[server.tuning]`. The [example](config.example.toml) lists all defaults.
+
+* Matrix `/sync` and Sliding Sync run separately from ordinary API traffic. A third
+  pool handles Matrix media, Range requests, PUTs on Web profiles, common Nextcloud
+  DAV paths, SSE requests and uploads of at least 1 MiB identified by Content-Length.
+  An ordinary Web GET with an unknown response size stays in the API pool.
+* Each group schedules across one to four pools on demand. With the default threshold
+  of 64 in-flight requests, request 65 can use another pool. Choose a threshold below
+  the peer's HTTP/2 stream limit. This heuristic uses local activity and leaves peer
+  SETTINGS intact. Idle sockets still expire. The limits describe scheduling and
+  simultaneous dials per profile and traffic group (per profile for PROXY Protocol). HTTP/1.1 can use multiple active sockets. Compatible
+  profiles can share a base HTTP client. PROXY Protocol retains separate keys per
+  source IP, destination, protocol, SNI and pool, with eight bounded shards.
+* A dropped connection triggers coordinated recovery with jitter. Only replayable
+  requests receive a proxy retry. Ordinary POSTs, uploads and partially delivered
+  responses are never replayed by this mechanism. A cancelled client releases its
+  slot. Set `separate_sync_pool`, `separate_bulk_pool` and `adaptive_h2_pool` to
+  `false` to use a single scheduling group with the default minimum width.
+* A successful DNS candidate may be preferred within the current answer. Failed
+  connections can rotate candidates and refresh an existing cache entry at most
+  once every five seconds. Pinned SNI addresses and strict family filters take
+  precedence. The DNS lookup budget is five seconds.
+* Each `[[proxies]]` or `[[web_proxies]]` may set `max_concurrent_requests`. Zero
+  leaves the listener limit in force. `reserved_api_concurrency_percent` protects
+  a fraction of listener capacity from sync and bulk traffic, rounded down. It
+  defaults to zero. A saturated limit returns 503 with Retry-After.
+* The optional response-header and body-idle timers default to zero. The header
+  deadline includes connection and retry time and skips streaming uploads. For
+  sync it is at least the requested timeout plus grace (30 s if missing, client
+  timeout capped at one hour). The body timer applies while waiting for a frame,
+  resets on progress and exempts SSE and WebSocket tunnels. Existing
+  `request_timeout_secs` retains its previous semantics. Leave it zero for long
+  transfers. A stalled response after headers terminates the stream.
+* Prometheus histograms track API, sync and bulk time to upstream response headers
+  (including retries), DNS resolution including cache hits, combined dial time including TLS,
+  connection queue waits, ordinary HTTP retry time and PROXY
+  Protocol dial time. Counters include transferred body bytes, header and idle
+  timeouts and PROXY Protocol socket creation and reuse. Set
+  `enable_upstream_metrics=false` to stop collecting these additional samples.
+  Labels never include request URLs, tokens or client addresses.
 
 ### Upgrading to 2.6.0
 
@@ -209,6 +253,17 @@ backend bk_matrix_proxy
 3. **`[server]`** (with optional `[server.reload]` and `[server.tuning]`) — Shared listener, TLS, `trusted_proxies`, management ACL, hot reload, and connection tuning.
 
 Legacy flat `[server].*` and `[upstream]`/`[routing]`/`[discovery]` sections remain 100% backward compatible. See [config.example.toml](config.example.toml) for a complete reference.
+
+## Loopback performance and recovery checks
+
+Build with `cargo build --release --locked`, then run
+`node scripts/bench-loopback.cjs --verify --wrk` with Node.js 22+, OpenSSL 3
+and wrk. Omit `--wrk` to run just the functional checks. For an older binary use
+`MATRIX_BENCH_BIN=/path/to/binary node scripts/bench-loopback.cjs --wrk`.
+Use `--throughput-only` to repeat the five wrk cases separately.
+The test uses temporary self-signed TLS on loopback, holds sync for 800 ms,
+drops shared H2 sessions, and measures 1 KiB and 1 MiB Web transfers.
+Results include the client, server and local OS. They do not predict WAN capacity.
 
 ## Development & Multi-Arch Build
 

@@ -1,5 +1,5 @@
 # =============================================================================
-# matrix-proxy v2.6.0 — 优化版通用 HTTPS Web 高性能同步转发配置模板
+# matrix-proxy v2.7.0 — 优化版通用 HTTPS Web 高性能同步转发配置模板
 # =============================================================================
 # 适用场景：
 #   1. 单进程同时代理「任意通用 HTTPS/HTTP Web 站点、API、WebSocket、SSE、WebDAV」
@@ -70,6 +70,19 @@ proxy_protocol_pool_max_entries = 512 # 出站 PPv2 连接池上限，30 秒周�
 tcp_keepalive_secs = 30               # 配合 Linux TCP_USER_TIMEOUT=30s 兼顾网络抖动与死链清理
 tcp_nodelay = true                    # 关闭 Nagle 算法，最小化首字节时间 (TTFB)
 listen_backlog = 4096
+
+# 2.7.0 可选参数，旧配置无需增加这些字段
+separate_bulk_pool = true            # 分离 Range、WebDAV、媒体与大文件上传
+adaptive_h2_pool = true              # 按在途请求数扩展连接池
+h2_max_connections_per_host = 4      # 每组最多使用 4 个并行连接池
+h2_streams_per_connection = 64       # 并发扩展阈值
+max_concurrent_connects_per_host = 4
+reconnect_coalescing = true          # 同一连接失效后合并重连
+reconnect_jitter_ms = 10
+reserved_api_concurrency_percent = 0 # 可选预留容量，例如 10 表示 10%
+upstream_response_header_timeout_secs = 0 # 默认不限制上游响应头等待时间
+upstream_body_idle_timeout_secs = 0  # 例如 120 秒，持续传输时无总时长限制，SSE 与 WebSocket 除外
+enable_upstream_metrics = true
 
 # 纯高速转发模式：关闭边缘媒体缓存（零 L1 内存缓存、零 L2 磁盘索引、零后台预加载扫描）
 [server.media_cache]

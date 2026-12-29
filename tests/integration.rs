@@ -4712,3 +4712,148 @@ async fn auth_cors_credentials_are_limited_to_known_public_origins() {
         }
     }
 }
+
+#[tokio::test]
+async fn per_profile_limit_and_reserved_api_survive_open_downloads() {
+    let origin = spawn_mock_router(Router::new().route("/api", get(|| async { "ok" })).route(
+        "/file",
+        get(|| async {
+            Body::from_stream(futures_util::stream::pending::<
+                Result<bytes::Bytes, std::io::Error>,
+            >())
+        }),
+    ))
+    .await;
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[server.tuning]
+max_concurrent_requests=3
+reserved_api_concurrency_percent=34
+[defaults]
+outbound_proxy="direct"
+[[web_proxies]]
+name="busy"
+public_url="https://busy.test"
+upstream_url="{origin}"
+max_concurrent_requests=1
+[[web_proxies]]
+name="other"
+public_url="https://other.test"
+upstream_url="{origin}"
+"#
+    ))
+    .unwrap();
+    let app = build_single_listener_app(cfg).await;
+    let call = |host: &str, path: &str| {
+        let mut request = Request::builder().uri(path).header(header::HOST, host);
+        if path == "/file" {
+            request = request.header(header::RANGE, "bytes=0-");
+        }
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let a = call("busy.test", "/file").await.unwrap();
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(
+        call("busy.test", "/api").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let b = call("other.test", "/file").await.unwrap();
+    assert_eq!(b.status(), StatusCode::OK);
+    assert_eq!(
+        call("other.test", "/file").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        call("other.test", "/api").await.unwrap().status(),
+        StatusCode::OK
+    );
+    drop((a, b));
+    assert_eq!(
+        call("busy.test", "/api").await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn new_deadlines_detect_stalls_but_spare_sse_and_release_capacity() {
+    use std::time::Duration;
+    let origin = spawn_mock_router(
+        Router::new()
+            .route(
+                "/headers",
+                get(|| async { std::future::pending::<String>().await }),
+            )
+            .route(
+                "/stall",
+                get(|| async {
+                    Body::from_stream(futures_util::stream::pending::<
+                        Result<bytes::Bytes, std::io::Error>,
+                    >())
+                }),
+            )
+            .route(
+                "/events",
+                get(|| async {
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                        .body(Body::from_stream(futures_util::stream::once(async {
+                            tokio::time::sleep(Duration::from_millis(1300)).await;
+                            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: ok\n\n"))
+                        })))
+                        .unwrap()
+                }),
+            ),
+    )
+    .await;
+    let app=web_app(&origin,"[server.tuning]\nupstream_response_header_timeout_secs=1\nupstream_body_idle_timeout_secs=1\nmax_concurrent_requests=3").await;
+    let call = |path: &str| {
+        app.clone().oneshot(
+            Request::builder()
+                .uri(path)
+                .header(header::HOST, "files.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(
+            async {
+                assert_eq!(
+                    call("/headers").await.unwrap().status(),
+                    StatusCode::GATEWAY_TIMEOUT
+                );
+            },
+            async {
+                let r = call("/stall").await.unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                assert!(r.into_body().collect().await.is_err());
+            },
+            async {
+                let r = call("/events").await.unwrap();
+                assert_eq!(
+                    r.into_body().collect().await.unwrap().to_bytes(),
+                    "data: ok\n\n"
+                );
+            }
+        );
+    })
+    .await
+    .unwrap();
+    let text = String::from_utf8(
+        call("/_proxy/metrics")
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(text.contains("matrix_proxy_upstream_body_idle_timeouts_total 1\n"));
+    assert!(text.contains("matrix_proxy_upstream_header_timeouts_total 1\n"));
+    assert!(text.contains("matrix_proxy_upstream_api_ttfb_seconds_count 2\n"));
+    assert!(text.contains("matrix_proxy_upstream_connect_duration_seconds_count "));
+    assert!(!text.contains("matrix_proxy_upstream_connect_duration_seconds_count 0\n"));
+}

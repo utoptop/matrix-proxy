@@ -72,6 +72,7 @@ pub type BoxedStream = Box<dyn AsyncReadWrite>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
+    slot: usize,
     scheme: String,
     host: String,
     port: u16,
@@ -81,6 +82,7 @@ struct PoolKey {
 }
 
 struct H2Entry {
+    generation: Arc<()>,
     sender: hyper::client::conn::http2::SendRequest<Body>,
     last_used: Instant,
 }
@@ -93,8 +95,16 @@ struct H1Entry {
 }
 
 enum SelectedConn {
-    H2(hyper::client::conn::http2::SendRequest<Body>),
+    H2(hyper::client::conn::http2::SendRequest<Body>, Arc<()>),
     H1(hyper::client::conn::http1::SendRequest<Body>),
+}
+
+const SHARDS: usize = 8;
+struct Shard {
+    h2_pool: Mutex<AHashMap<PoolKey, H2Entry>>,
+    h1_pool: Arc<H1Pool>,
+    last_sweep: Mutex<Instant>,
+    max_entries: usize,
 }
 
 /// High-performance HTTP/2 + HTTP/1.1 upstream client supporting HAProxy PROXY Protocol v1/v2.
@@ -111,12 +121,12 @@ pub struct Ppv2Client {
     idle_timeout: Duration,
     tcp_keepalive: Duration,
     tcp_nodelay: bool,
-    max_entries: usize,
-    h2_pool: Mutex<AHashMap<PoolKey, H2Entry>>,
-    h1_pool: Arc<H1Pool>,
+    shards: [Shard; SHARDS],
+    hash: ahash::RandomState,
+    connects: tokio::sync::Semaphore,
+    tuning: crate::config::TransportConfig,
     /// Per-key singleflight coalescing map preventing cold-start TLS/H2 handshake stampedes.
     in_flight: Arc<Mutex<AHashMap<PoolKey, Arc<Notify>>>>,
-    last_sweep: Mutex<Instant>,
     metrics: Option<Arc<ProxyMetrics>>,
 }
 
@@ -167,11 +177,21 @@ impl Ppv2Client {
             idle_timeout: Duration::from_secs(server.pool_idle_timeout_secs.max(10)),
             tcp_keepalive: Duration::from_secs(server.tcp_keepalive_secs),
             tcp_nodelay: server.tcp_nodelay,
-            max_entries: server.proxy_protocol_pool_max_entries.max(32),
-            h2_pool: Mutex::new(AHashMap::with_capacity(8)),
-            h1_pool: Arc::new(Mutex::new(AHashMap::with_capacity(4))),
+            shards: std::array::from_fn(|i| {
+                let max = server.proxy_protocol_pool_max_entries.max(32);
+                Shard {
+                    h2_pool: Mutex::new(AHashMap::new()),
+                    h1_pool: Arc::new(Mutex::new(AHashMap::new())),
+                    last_sweep: Mutex::new(Instant::now()),
+                    max_entries: max / SHARDS + usize::from(i < max % SHARDS),
+                }
+            }),
+            hash: ahash::RandomState::new(),
+            connects: tokio::sync::Semaphore::new(
+                server.transport.max_concurrent_connects_per_host,
+            ),
+            tuning: server.transport.clone(),
             in_flight: Arc::new(Mutex::new(AHashMap::with_capacity(8))),
-            last_sweep: Mutex::new(Instant::now()),
             metrics,
         })
     }
@@ -224,6 +244,33 @@ impl Ppv2Client {
         proto: ProxyProtocol,
         client_addr: Option<SocketAddr>,
     ) -> Result<Response<Incoming>> {
+        self.send_scheduled(
+            0,
+            method,
+            target_url,
+            host_override,
+            tls_host_override,
+            headers,
+            body,
+            proto,
+            client_addr,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn send_scheduled(
+        &self,
+        slot: usize,
+        method: Method,
+        target_url: &Url,
+        host_override: Option<&str>,
+        tls_host_override: Option<&str>,
+        headers: HeaderMap,
+        body: &mut OutboundBody,
+        proto: ProxyProtocol,
+        client_addr: Option<SocketAddr>,
+    ) -> Result<Response<Incoming>> {
         let host = target_url
             .host_str()
             .ok_or_else(|| anyhow!("missing upstream host in {target_url}"))?
@@ -239,6 +286,7 @@ impl Ppv2Client {
         };
 
         let key = PoolKey {
+            slot,
             scheme: target_url.scheme().to_ascii_lowercase(),
             host: host.clone(),
             port,
@@ -257,163 +305,81 @@ impl Ppv2Client {
             }
         };
 
-        let can_replay_body = body.is_replayable();
-
-        // Try pooled connection first; on transient connect error for replayable requests, retry once after 100ms.
-        let (conn, was_reused) = match self
-            .checkout_or_connect(&key, &host, port, use_tls, proto, client_addr)
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) if can_replay_body => {
-                self.evict_h2(&key);
-                self.record_retry();
-                debug!(host = %host, port, error = %err, "PROXY Protocol connect failed on replayable request; retrying once");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let fresh = self
-                    .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
-                    .await?;
-                (fresh, false)
-            }
-            Err(err) => return Err(err),
-        };
-
-        match conn {
-            SelectedConn::H2(mut sender) => {
-                if let Err(err) = sender.ready().await {
-                    if was_reused {
-                        self.evict_h2(&key);
-                        self.record_retry();
-                        debug!(host = %host, port, error = %err, "stale pooled PROXY Protocol H2 connection evicted before send; reconnecting");
-                        let fresh = self
-                            .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
-                            .await?;
-                        let req = build_hyper_req(
-                            &method,
-                            &pq,
-                            &host_hdr,
-                            &headers,
-                            body.into_hyper_body(),
-                        )?;
-                        return self.dispatch_on_conn(&key, fresh, req).await;
+        let mut retried = false;
+        loop {
+            let selected = self
+                .checkout_or_connect(&key, &host, port, use_tls, proto, client_addr)
+                .await;
+            let mut sent = false;
+            let result = match selected {
+                Ok((conn, reused)) => {
+                    if reused
+                        && self.tuning.enable_upstream_metrics
+                        && let Some(m) = &self.metrics
+                    {
+                        m.upstream.pp_reuse.fetch_add(1, Ordering::Relaxed);
                     }
-                    return Err(err).context("upstream H2 sender not ready");
-                }
-
-                let req =
-                    build_hyper_req(&method, &pq, &host_hdr, &headers, body.into_hyper_body())?;
-                match sender.send_request(h2_request(&key.scheme, req)?).await {
-                    Ok(resp) => Ok(resp),
-                    Err(err) if can_replay_body => {
-                        self.evict_h2(&key);
-                        self.record_retry();
-                        debug!(host = %host, port, was_reused, error = %err, "PROXY Protocol H2 request failed on replayable request; reconnecting and retrying once");
-                        if !was_reused {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                    let mut request = || {
+                        sent = true;
+                        build_hyper_req(&method, &pq, &host_hdr, &headers, body.into_hyper_body())
+                    };
+                    match conn {
+                        SelectedConn::H2(mut sender, generation) => {
+                            let response = match sender.ready().await {
+                                Ok(()) => {
+                                    sender
+                                        .send_request(h2_request(&key.scheme, request()?)?)
+                                        .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            if response.is_err() {
+                                let mut pool = self.shard(&key).h2_pool.lock();
+                                if pool
+                                    .get(&key)
+                                    .is_some_and(|e| Arc::ptr_eq(&generation, &e.generation))
+                                {
+                                    pool.remove(&key);
+                                }
+                            }
+                            response.context("upstream H2 send failed")
                         }
-                        let fresh = self
-                            .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
-                            .await?;
-                        let retry_req = build_hyper_req(
-                            &method,
-                            &pq,
-                            &host_hdr,
-                            &headers,
-                            body.into_hyper_body(),
-                        )?;
-                        self.dispatch_on_conn(&key, fresh, retry_req).await
-                    }
-                    Err(err) => {
-                        self.evict_h2(&key);
-                        Err(err).context("upstream H2 request failed")
+                        SelectedConn::H1(mut sender) => match sender.ready().await {
+                            Ok(()) => match sender.send_request(request()?).await {
+                                Ok(r) => {
+                                    self.return_h1(key.clone(), sender);
+                                    Ok(r)
+                                }
+                                Err(e) => Err(e).context("upstream H1 send failed"),
+                            },
+                            Err(e) => Err(e).context("upstream H1 not ready"),
+                        },
                     }
                 }
-            }
-            SelectedConn::H1(mut sender) => {
-                if let Err(err) = sender.ready().await {
-                    if was_reused {
-                        self.record_retry();
-                        debug!(host = %host, port, error = %err, "stale pooled PROXY Protocol H1 connection evicted before send; reconnecting");
-                        let fresh = self
-                            .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
-                            .await?;
-                        let req = build_hyper_req(
-                            &method,
-                            &pq,
-                            &host_hdr,
-                            &headers,
-                            body.into_hyper_body(),
-                        )?;
-                        return self.dispatch_on_conn(&key, fresh, req).await;
+                Err(err) => {
+                    if retried || !body.is_replayable() {
+                        return Err(err);
                     }
-                    return Err(err).context("upstream H1 sender not ready");
+                    self.record_retry();
+                    retried = true;
+                    crate::transport::backoff(self.tuning.reconnect_jitter_ms, true).await;
+                    continue;
                 }
-
-                let req =
-                    build_hyper_req(&method, &pq, &host_hdr, &headers, body.into_hyper_body())?;
-                match sender.send_request(req).await {
-                    Ok(resp) => {
-                        self.return_h1(key, sender);
-                        Ok(resp)
-                    }
-                    Err(err) if can_replay_body => {
-                        self.record_retry();
-                        debug!(host = %host, port, was_reused, error = %err, "PROXY Protocol H1 request failed on replayable request; reconnecting and retrying once");
-                        if !was_reused {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        let fresh = self
-                            .connect_fresh(&key, &host, port, use_tls, proto, client_addr)
-                            .await?;
-                        let retry_req = build_hyper_req(
-                            &method,
-                            &pq,
-                            &host_hdr,
-                            &headers,
-                            body.into_hyper_body(),
-                        )?;
-                        self.dispatch_on_conn(&key, fresh, retry_req).await
-                    }
-                    Err(err) => Err(err).context("upstream H1 request failed"),
+            };
+            match result {
+                Ok(r) => return Ok(r),
+                Err(e) if retried || (sent && !body.is_replayable()) => return Err(e),
+                Err(_) => {
+                    self.record_retry();
+                    retried = true;
+                    crate::transport::backoff(self.tuning.reconnect_jitter_ms, false).await;
                 }
             }
         }
     }
 
-    async fn dispatch_on_conn(
-        &self,
-        key: &PoolKey,
-        conn: SelectedConn,
-        req: Request<Body>,
-    ) -> Result<Response<Incoming>> {
-        match conn {
-            SelectedConn::H2(mut sender) => {
-                sender
-                    .ready()
-                    .await
-                    .context("fresh upstream H2 sender not ready")?;
-                sender
-                    .send_request(h2_request(&key.scheme, req)?)
-                    .await
-                    .context("fresh upstream H2 request failed")
-            }
-            SelectedConn::H1(mut sender) => {
-                sender
-                    .ready()
-                    .await
-                    .context("fresh upstream H1 sender not ready")?;
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .context("fresh upstream H1 request failed")?;
-                self.return_h1(key.clone(), sender);
-                Ok(resp)
-            }
-        }
-    }
-
-    fn evict_h2(&self, key: &PoolKey) {
-        self.h2_pool.lock().remove(key);
+    fn shard(&self, key: &PoolKey) -> &Shard {
+        &self.shards[self.hash.hash_one(key) as usize % SHARDS]
     }
 
     fn record_retry(&self) {
@@ -490,11 +456,14 @@ impl Ppv2Client {
     fn try_checkout_pooled(&self, key: &PoolKey) -> Option<SelectedConn> {
         // 1. Fast path: reuse warm multiplexed H2 connection for this `(upstream, proto, client_ip)`.
         {
-            let mut pool = self.h2_pool.lock();
+            let mut pool = self.shard(key).h2_pool.lock();
             if let Some(entry) = pool.get_mut(key) {
                 if !entry.sender.is_closed() && entry.last_used.elapsed() < self.idle_timeout {
                     entry.last_used = Instant::now();
-                    return Some(SelectedConn::H2(entry.sender.clone()));
+                    return Some(SelectedConn::H2(
+                        entry.sender.clone(),
+                        entry.generation.clone(),
+                    ));
                 }
                 pool.remove(key);
             }
@@ -502,7 +471,7 @@ impl Ppv2Client {
 
         // 2. Fast path: reuse idle H1 connection for this `(upstream, proto, client_ip)`.
         {
-            let mut pool = self.h1_pool.lock();
+            let mut pool = self.shard(key).h1_pool.lock();
             if let Some(vec) = pool.get_mut(key) {
                 while let Some(entry) = vec.pop() {
                     if !entry.sender.is_closed() && entry.last_used.elapsed() < self.idle_timeout {
@@ -531,6 +500,12 @@ impl Ppv2Client {
             return Ok((conn, true));
         }
 
+        if !self.tuning.reconnect_coalescing {
+            return self
+                .connect_fresh(key, host, port, use_tls, proto, client_addr)
+                .await
+                .map(|c| (c, false));
+        }
         // Singleflight cold-dial coalescing: if another task is already dialing this exact PoolKey,
         // wait briefly for it to populate `h2_pool` instead of opening redundant TLS/H2 connections.
         let (waiter, leader_guard) = {
@@ -582,6 +557,17 @@ impl Ppv2Client {
         proto: ProxyProtocol,
         client_addr: Option<SocketAddr>,
     ) -> Result<SelectedConn> {
+        let started = Instant::now();
+        let _permit = tokio::time::timeout(self.connect_timeout, self.connects.acquire()).await??;
+        if let Some(conn) = self.try_checkout_pooled(key) {
+            return Ok(conn);
+        }
+        if self.tuning.enable_upstream_metrics
+            && let Some(m) = &self.metrics
+        {
+            m.upstream.queue.observe(started.elapsed());
+        }
+        let dial = Instant::now();
         // Cold path: open TCP -> send PROXY Protocol header -> TLS handshake (ALPN h2,http/1.1) -> HTTP handshake.
         let (stream, is_h2) = tokio::time::timeout(
             self.connect_timeout,
@@ -590,6 +576,12 @@ impl Ppv2Client {
         .await
         .with_context(|| format!("PROXY Protocol {proto} connect timeout to {host}:{port}"))??;
 
+        if self.tuning.enable_upstream_metrics
+            && let Some(m) = &self.metrics
+        {
+            m.upstream.pp_new.fetch_add(1, Ordering::Relaxed);
+            m.upstream.pp_connect.observe(dial.elapsed());
+        }
         let io = TokioIo::new(stream);
 
         if is_h2 {
@@ -598,8 +590,11 @@ impl Ppv2Client {
                 .timer(TokioTimer::new())
                 .adaptive_window(true)
                 .max_frame_size(32 * 1024)
-                .keep_alive_interval(Duration::from_secs(20))
-                .keep_alive_timeout(Duration::from_secs(20))
+                .keep_alive_interval(
+                    (self.tuning.h2_keepalive_interval_secs > 0)
+                        .then(|| Duration::from_secs(self.tuning.h2_keepalive_interval_secs)),
+                )
+                .keep_alive_timeout(Duration::from_secs(self.tuning.h2_keepalive_timeout_secs))
                 .keep_alive_while_idle(true);
 
             let (sender, conn) = h2_builder
@@ -613,8 +608,9 @@ impl Ppv2Client {
                 }
             });
 
-            self.store_h2(key.clone(), sender.clone());
-            Ok(SelectedConn::H2(sender))
+            let generation = Arc::new(());
+            self.store_h2(key.clone(), sender.clone(), generation.clone());
+            Ok(SelectedConn::H2(sender, generation))
         } else {
             let (sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
@@ -656,12 +652,13 @@ impl Ppv2Client {
             (proxied, None)
         } else {
             let tcp = global_dns_resolver()
-                .connect_tcp_fast_with_family(
+                .connect_with_policy(
                     clean_host,
                     port,
                     self.tcp_nodelay,
                     self.tcp_keepalive,
                     self.ip_version,
+                    &self.tuning,
                 )
                 .await
                 .with_context(|| format!("TCP connect to {host}:{port} failed"))?;
@@ -703,9 +700,9 @@ impl Ppv2Client {
         Ok((Box::new(tls_stream), negotiated_h2))
     }
 
-    fn maybe_sweep_stale_pools(&self, now: Instant) {
+    fn maybe_sweep_stale_pools(&self, shard: &Shard, now: Instant) {
         let should_sweep = {
-            let mut last = self.last_sweep.lock();
+            let mut last = shard.last_sweep.lock();
             if now.duration_since(*last) >= Duration::from_secs(30) {
                 *last = now;
                 true
@@ -717,7 +714,7 @@ impl Ppv2Client {
             return;
         }
         {
-            let mut pool = self.h2_pool.lock();
+            let mut pool = shard.h2_pool.lock();
             pool.retain(|_, v| {
                 !v.sender.is_closed() && now.duration_since(v.last_used) < self.idle_timeout
             });
@@ -726,7 +723,7 @@ impl Ppv2Client {
             }
         }
         {
-            let mut pool = self.h1_pool.lock();
+            let mut pool = shard.h1_pool.lock();
             pool.retain(|_, vec| {
                 vec.retain(|e| {
                     !e.sender.is_closed() && now.duration_since(e.last_used) < self.idle_timeout
@@ -739,15 +736,21 @@ impl Ppv2Client {
         }
     }
 
-    fn store_h2(&self, key: PoolKey, sender: hyper::client::conn::http2::SendRequest<Body>) {
+    fn store_h2(
+        &self,
+        key: PoolKey,
+        sender: hyper::client::conn::http2::SendRequest<Body>,
+        generation: Arc<()>,
+    ) {
+        let shard = self.shard(&key);
         let now = Instant::now();
-        self.maybe_sweep_stale_pools(now);
-        let mut pool = self.h2_pool.lock();
-        if pool.len() >= self.max_entries {
+        self.maybe_sweep_stale_pools(shard, now);
+        let mut pool = shard.h2_pool.lock();
+        if pool.len() >= shard.max_entries && !pool.contains_key(&key) {
             pool.retain(|_, v| {
                 !v.sender.is_closed() && now.duration_since(v.last_used) < self.idle_timeout
             });
-            if pool.len() >= self.max_entries {
+            if pool.len() >= shard.max_entries && !pool.contains_key(&key) {
                 // Evict oldest entry to keep pool strictly bounded.
                 if let Some(oldest_key) = pool
                     .iter()
@@ -761,6 +764,7 @@ impl Ppv2Client {
         pool.insert(
             key,
             H2Entry {
+                generation,
                 sender,
                 last_used: now,
             },
@@ -768,13 +772,15 @@ impl Ppv2Client {
     }
 
     fn return_h1(&self, key: PoolKey, mut sender: hyper::client::conn::http1::SendRequest<Body>) {
+        let shard = self.shard(&key);
+        self.maybe_sweep_stale_pools(shard, Instant::now());
         if sender.is_closed() {
             return;
         }
         if sender.is_ready() {
             Self::store_h1(
-                &self.h1_pool,
-                self.max_entries,
+                &shard.h1_pool,
+                shard.max_entries,
                 self.idle_timeout,
                 key,
                 sender,
@@ -783,8 +789,8 @@ impl Ppv2Client {
         }
         // H1 becomes reusable only after the response body drains. Never
         // block delivery of the response waiting for that same body.
-        let pool = Arc::downgrade(&self.h1_pool);
-        let max = self.max_entries;
+        let pool = Arc::downgrade(&shard.h1_pool);
+        let max = shard.max_entries;
         let idle = self.idle_timeout;
         tokio::spawn(async move {
             if sender.ready().await.is_ok()
@@ -804,7 +810,7 @@ impl Ppv2Client {
     ) {
         let mut pool = pool.lock();
         let now = Instant::now();
-        if pool.len() >= max_entries {
+        if pool.len() >= max_entries && !pool.contains_key(&key) {
             pool.retain(|_, vec| {
                 vec.retain(|e| {
                     !e.sender.is_closed() && now.duration_since(e.last_used) < idle_timeout

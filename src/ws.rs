@@ -273,12 +273,13 @@ async fn connect_upstream_ws_stream(
         (proxied, None)
     } else {
         let tcp = global_dns_resolver()
-            .connect_tcp_fast_with_family(
+            .connect_with_policy(
                 clean_target,
                 target_port,
                 server_cfg.tcp_nodelay,
                 keepalive,
                 ip_version,
+                &server_cfg.transport,
             )
             .await
             .with_context(|| format!("TCP connect to {target_host}:{target_port} failed"))?;

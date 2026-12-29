@@ -1,5 +1,5 @@
 # =============================================================================
-# matrix-proxy v2.0 — Hardened Docker Compose Example
+# matrix-proxy v2.7.0 — Hardened Docker Compose Example
 # Quick start:
 #   cp config.example.toml config.toml
 #   docker compose up -d
@@ -7,7 +7,7 @@
 services:
   matrix-proxy:
     # Available from both Docker Hub and GitHub Container Registry (GHCR):
-    #   - utoptop/matrix-proxy:1.0  (or :latest)
+    #   - utoptop/matrix-proxy:2.7.0 (also :latest and :1.0)
     #   - ghcr.io/utoptop/matrix-proxy:latest
     image: utoptop/matrix-proxy:1.0
     container_name: matrix-proxy

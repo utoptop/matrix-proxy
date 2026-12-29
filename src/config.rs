@@ -289,6 +289,8 @@ pub struct ServerReloadConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ServerTuningConfig {
+    #[serde(flatten)]
+    pub transport: TransportConfig,
     pub max_rewrite_body_bytes: Option<usize>,
     pub max_concurrent_requests: Option<usize>,
     pub rate_limit_rps: Option<u64>,
@@ -301,6 +303,91 @@ pub struct ServerTuningConfig {
     #[serde(alias = "ppv2_pool_max_entries")]
     pub proxy_protocol_pool_max_entries: Option<usize>,
     pub listen_backlog: Option<u32>,
+}
+
+/// Outbound scheduling and recovery. Only the two streaming deadlines are opt-in:
+/// existing deployments may run arbitrarily long requests and sparse event feeds.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TransportConfig {
+    pub separate_sync_pool: bool,
+    pub separate_bulk_pool: bool,
+    pub adaptive_h2_pool: bool,
+    pub h2_min_connections_per_host: usize,
+    pub h2_max_connections_per_host: usize,
+    pub h2_streams_per_connection: usize,
+    pub max_concurrent_connects_per_host: usize,
+    pub reconnect_coalescing: bool,
+    pub reconnect_jitter_ms: u64,
+    pub h2_keepalive_interval_secs: u64,
+    pub h2_keepalive_timeout_secs: u64,
+    pub upstream_response_header_timeout_secs: u64,
+    pub upstream_body_idle_timeout_secs: u64,
+    pub sync_timeout_grace_secs: u64,
+    pub reserved_api_concurrency_percent: usize,
+    pub enable_upstream_metrics: bool,
+    pub dns_failure_refresh: bool,
+    pub adaptive_ip_selection: bool,
+}
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            separate_sync_pool: true,
+            separate_bulk_pool: true,
+            adaptive_h2_pool: true,
+            h2_min_connections_per_host: 1,
+            h2_max_connections_per_host: 4,
+            h2_streams_per_connection: 64,
+            max_concurrent_connects_per_host: 4,
+            reconnect_coalescing: true,
+            reconnect_jitter_ms: 10,
+            h2_keepalive_interval_secs: 20,
+            h2_keepalive_timeout_secs: 20,
+            upstream_response_header_timeout_secs: 0,
+            upstream_body_idle_timeout_secs: 0,
+            sync_timeout_grace_secs: 20,
+            reserved_api_concurrency_percent: 0,
+            enable_upstream_metrics: true,
+            dns_failure_refresh: true,
+            adaptive_ip_selection: true,
+        }
+    }
+}
+impl TransportConfig {
+    fn validate(&self) -> Result<()> {
+        if !(1..=16).contains(&self.h2_max_connections_per_host)
+            || !(1..=self.h2_max_connections_per_host).contains(&self.h2_min_connections_per_host)
+            || !(1..=65535).contains(&self.h2_streams_per_connection)
+        {
+            bail!(
+                "server.tuning requires 1 <= h2_min_connections_per_host <= h2_max_connections_per_host <= 16 and 1..65535 h2_streams_per_connection"
+            );
+        }
+        if !(1..=1024).contains(&self.max_concurrent_connects_per_host)
+            || self.reconnect_jitter_ms > 5000
+            || self.reserved_api_concurrency_percent > 99
+        {
+            bail!(
+                "invalid server.tuning connection limit (1..1024), jitter (0..5000 ms) or reserved API capacity (0..99%)"
+            );
+        }
+        if self.h2_keepalive_timeout_secs == 0
+            || [
+                self.h2_keepalive_interval_secs,
+                self.h2_keepalive_timeout_secs,
+                self.upstream_response_header_timeout_secs,
+                self.upstream_body_idle_timeout_secs,
+                self.sync_timeout_grace_secs,
+            ]
+            .into_iter()
+            .any(|x| x > 604800)
+        {
+            bail!(
+                "server.tuning transport deadlines must be within seven days and h2_keepalive_timeout_secs must be positive"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Optional `[server.media_cache]` sub-table for edge caching of immutable Matrix media & thumbnails.
@@ -554,6 +641,8 @@ pub struct ServerConfig {
     pub reload: Option<ServerReloadConfig>,
     /// Clean structured performance & abuse protection settings (`[server.tuning]`).
     pub tuning: Option<ServerTuningConfig>,
+    #[serde(skip)]
+    pub transport: TransportConfig,
     /// Optional edge media cache settings (`[server.media_cache]`).
     pub media_cache: MediaCacheConfig,
     pub max_rewrite_body_bytes: usize,
@@ -605,6 +694,7 @@ impl Default for ServerConfig {
             expose_info: ExposeInfoMode::Trusted,
             reload: None,
             tuning: None,
+            transport: TransportConfig::default(),
             media_cache: MediaCacheConfig::default(),
             max_rewrite_body_bytes: 4 * 1024 * 1024,
             max_concurrent_requests: 10_000,
@@ -791,6 +881,7 @@ impl Default for DiscoveryConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProxyProfileInput {
+    pub max_concurrent_requests: usize,
     pub name: Option<String>,
     /// Optional profile mode (`"matrix"` | `"web"` / `"https"` / `"http"`).
     /// Automatically inferred as `"web"` inside `[[web_proxies]]` or when `upstream_url` is set.
@@ -922,6 +1013,7 @@ pub struct ProxyProfileInput {
 /// Normalized, validated, self-contained runtime configuration for a single upstream proxy profile.
 #[derive(Debug, Clone)]
 pub struct ProxyProfile {
+    pub max_concurrent_requests: usize,
     pub name: String,
     pub mode: ProxyMode,
     pub listen: SocketAddr,
@@ -1072,6 +1164,7 @@ impl Config {
             }
         }
         if let Some(tuning) = self.server.tuning.take() {
+            self.server.transport = tuning.transport;
             if let Some(v) = tuning.max_rewrite_body_bytes {
                 self.server.max_rewrite_body_bytes = v;
             }
@@ -1483,6 +1576,16 @@ impl Config {
     }
 
     pub fn normalize_and_validate(&mut self) -> Result<()> {
+        self.server.transport.validate()?;
+        if self.server.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS
+            || self
+                .proxies
+                .iter()
+                .chain(&self.web_proxies)
+                .any(|p| p.max_concurrent_requests > tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            bail!("max_concurrent_requests exceeds the supported semaphore capacity");
+        }
         normalize_http_url_opt(&mut self.server.matrix_proxy_public_url);
         normalize_http_url_opt(&mut self.server.matrix_proxy_public_auth_url);
         normalize_opt_string(&mut self.server.tls_cert_path);
@@ -1926,6 +2029,7 @@ impl Config {
             )?;
 
             out.push(ProxyProfile {
+                max_concurrent_requests: raw.max_concurrent_requests,
                 name,
                 mode,
                 listen,
@@ -2010,6 +2114,7 @@ impl Config {
         )?;
 
         Ok(ProxyProfile {
+            max_concurrent_requests: 0,
             name: "default".to_string(),
             mode: ProxyMode::Matrix,
             listen,

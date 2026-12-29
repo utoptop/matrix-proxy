@@ -19,6 +19,7 @@ use crate::ppv2_client::{MAX_METADATA_BODY_BYTES, OutboundBody, Ppv2Client, mayb
 use crate::rewrite::{PublicContext, RewriteEngine, build_upstream_target_url};
 use crate::root_page::build_matrix_root_response;
 use crate::router::{RouteTarget, VhostRouter, classify_request, extract_request_host};
+use crate::transport::{Lease, Scheduler, Traffic};
 use crate::ws::{
     build_client_tls_config, build_client_tls_config_owned, is_websocket_upgrade, proxy_websocket,
     reqwest_url_for_sni, trim_ipv6_brackets,
@@ -209,6 +210,9 @@ impl ClientPoolRegistry {
 }
 
 pub struct ProxyInstance {
+    scheduler: Scheduler,
+    auth_lane: crate::transport::Lane,
+    profile_limit: Option<Arc<Semaphore>>,
     pub profile: Arc<ProxyProfile>,
     /// Precomputed `PublicContext` when `matrix_proxy_public_url` is configured (zero allocs per request).
     pub static_public_ctx: Option<PublicContext>,
@@ -327,6 +331,9 @@ impl ProxyInstance {
         };
 
         Ok(Arc::new(Self {
+            auth_lane: Default::default(),
+            scheduler: Scheduler::new(&server.transport),
+            profile_limit: capacity(profile.max_concurrent_requests),
             profile,
             static_public_ctx,
             discovery,
@@ -405,7 +412,11 @@ fn warn_if_pp_on_standard_https_port(profile: &ProxyProfile) {
     }
 }
 
+fn capacity(n: usize) -> Option<Arc<Semaphore>> {
+    (n > 0).then(|| Arc::new(Semaphore::new(n)))
+}
 pub struct ListenerState {
+    background_limit: Option<Arc<Semaphore>>,
     pub runtime: Arc<RuntimeConfig>,
     pub plan: ListenerPlan,
     pub vhost: VhostRouter<ProxyInstance>,
@@ -493,7 +504,12 @@ impl ListenerState {
         let reload_path = format!("{prefix}/reload");
         let reload_path_slash = format!("{reload_path}/");
 
+        let max = runtime.server.max_concurrent_requests;
+        let reserve = max / 100 * runtime.server.transport.reserved_api_concurrency_percent
+            + max % 100 * runtime.server.transport.reserved_api_concurrency_percent / 100;
+        let background_limit = (reserve > 0).then(|| Arc::new(Semaphore::new(max - reserve)));
         Ok(Arc::new(Self {
+            background_limit,
             runtime,
             plan,
             vhost,
@@ -517,8 +533,12 @@ impl ListenerState {
     /// on this listener (bounded per-profile timeout so one unreachable upstream never stalls startup).
     pub async fn warm_up_discovery(&self) -> Result<()> {
         let futs = self.vhost.instances().iter().map(|inst| async move {
+            let may_resolve = |host: &str| {
+                inst.profile.upstream.outbound_proxy.is_none()
+                    || should_bypass_outbound_proxy(host, &inst.profile.upstream.outbound_no_proxy)
+            };
             if let Some(web) = &inst.web_upstreams {
-                if let Some(host) = web.matrix_url.host_str() {
+                if let Some(host) = web.matrix_url.host_str().filter(|h| may_resolve(h)) {
                     global_dns_resolver().prewarm(host);
                 }
                 return Ok(());
@@ -531,14 +551,14 @@ impl ListenerState {
             match res {
                 Ok(Ok(resolved)) => {
                     // Pre-warm in-process DNS cache for both Matrix & Auth origins and prime an
-                    // idle HTTP/2 + TLS 1.3 connection on `stream_client` so the very first user
-                    // `/sync` never pays cold DNS + TCP + TLS handshake latency.
+                    // idle HTTP/2 connection for ordinary API calls. Dedicated sync and
+                    // bulk clients are created only when a real request needs them.
                     let dns = global_dns_resolver();
-                    if let Some(host) = resolved.matrix_url.host_str() {
+                    if let Some(host) = resolved.matrix_url.host_str().filter(|h| may_resolve(h)) {
                         dns.prewarm(host);
                     }
                     if let Some(auth_url) = resolved.auth_url.as_ref()
-                        && let Some(host) = auth_url.host_str()
+                        && let Some(host) = auth_url.host_str().filter(|h| may_resolve(h))
                     {
                         dns.prewarm(host);
                     }
@@ -684,11 +704,14 @@ fn build_http_client(
     };
     let tls_cfg =
         build_client_tls_config_owned(profile.upstream.danger_accept_invalid_certs, alpn)?;
-    let dns_resolver = Arc::new(ScopedDnsResolver::new(
-        global_dns_resolver(),
-        profile.upstream.upstream_ip_version,
-        pinned_sni_hosts.to_vec(),
-    ));
+    let dns_resolver = Arc::new(
+        ScopedDnsResolver::new(
+            global_dns_resolver(),
+            profile.upstream.upstream_ip_version,
+            pinned_sni_hosts.to_vec(),
+        )
+        .adaptive(server.transport.adaptive_ip_selection),
+    );
     let mut builder = reqwest::Client::builder()
         .redirect(redirect_policy)
         .dns_resolver(dns_resolver)
@@ -701,8 +724,14 @@ fn build_http_client(
         .tcp_nodelay(server.tcp_nodelay)
         .http2_adaptive_window(true)
         .http2_max_frame_size(32 * 1024)
-        .http2_keep_alive_interval(Duration::from_secs(20))
-        .http2_keep_alive_timeout(Duration::from_secs(20))
+        .connector_layer(crate::transport::DialLayer)
+        .http2_keep_alive_interval(
+            (server.transport.h2_keepalive_interval_secs > 0)
+                .then(|| Duration::from_secs(server.transport.h2_keepalive_interval_secs)),
+        )
+        .http2_keep_alive_timeout(Duration::from_secs(
+            server.transport.h2_keepalive_timeout_secs,
+        ))
         .http2_keep_alive_while_idle(true);
 
     if server.tcp_keepalive_secs > 0 {
@@ -751,12 +780,16 @@ fn build_http_client(
 // cancellation, or WebSocket tunnel teardown.
 pub(crate) struct RequestGuards {
     _request: ActiveRequestGuard,
-    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _permits: [Option<tokio::sync::OwnedSemaphorePermit>; 3],
+    lease: Lease,
 }
 
 struct TrackedBody {
     body: Body,
     guards: Option<Arc<RequestGuards>>,
+    metrics: Option<Arc<ProxyMetrics>>,
+    idle: Option<Duration>,
+    timer: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl HttpBody for TrackedBody {
@@ -768,6 +801,35 @@ impl HttpBody for TrackedBody {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if frame.is_pending() {
+            if let Some(idle) = self.idle {
+                let timer = self
+                    .timer
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
+                if timer.as_mut().poll(cx).is_ready() {
+                    if let Some(m) = &self.metrics {
+                        m.upstream.idle_timeouts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.guards.take();
+                    return std::task::Poll::Ready(Some(Err(axum::Error::new(
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream body stalled"),
+                    ))));
+                }
+            }
+        } else {
+            self.timer = None;
+            if let Some(m) = &self.metrics
+                && let std::task::Poll::Ready(Some(Ok(frame))) = &frame
+                && let Some(data) = frame.data_ref()
+            {
+                let counter = if self.guards.is_some() {
+                    &m.upstream.bytes_sent
+                } else {
+                    &m.upstream.bytes_received
+                };
+                counter.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+        }
         if matches!(frame, std::task::Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream()
         {
             self.guards.take();
@@ -824,28 +886,6 @@ async fn handle_request(
         req.headers_mut().insert(http::header::HOST, host);
     }
     let request_guard = live.metrics.track_request();
-
-    // 2. Global/per-listener concurrency guard (backpressure against flood/OOM).
-    let permit = if let Some(sem) = &state.concurrency {
-        match Arc::clone(sem).try_acquire_owned() {
-            Ok(p) => Some(p),
-            Err(_) => {
-                live.metrics
-                    .concurrency_rejected_total
-                    .fetch_add(1, Ordering::Relaxed);
-                let mut resp = json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "M_LIMIT_EXCEEDED",
-                    "Proxy concurrency limit reached",
-                );
-                resp.headers_mut()
-                    .insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
-                return resp;
-            }
-        }
-    } else {
-        None
-    };
 
     // 3. Extract verified real client IP (anti-spoofing protected; borrows headers with zero clone).
     let inbound = req
@@ -1024,6 +1064,48 @@ async fn handle_request(
         _ => {}
     }
 
+    let tuning = &state.runtime.server.transport;
+    let traffic = Traffic::classify(&target, &req);
+    let mut permits = [None, None, None];
+    for (slot, limit) in permits.iter_mut().zip([
+        if traffic != Traffic::Api {
+            state.background_limit.as_ref()
+        } else {
+            None
+        },
+        inst.profile_limit.as_ref(),
+        state.concurrency.as_ref(),
+    ]) {
+        if let Some(sem) = limit {
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                live.metrics
+                    .concurrency_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let mut resp = json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "M_LIMIT_EXCEEDED",
+                    "Proxy concurrency limit reached",
+                );
+                resp.headers_mut()
+                    .insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return resp;
+            };
+            *slot = Some(permit);
+        }
+    }
+    let metrics = tuning.enable_upstream_metrics.then(|| live.metrics.clone());
+    if metrics.is_some() && !req.body().is_end_stream() && !is_websocket_upgrade(req.headers()) {
+        req = req.map(|body| {
+            Body::new(TrackedBody {
+                body,
+                guards: None,
+                metrics: metrics.clone(),
+                idle: None,
+                timer: None,
+            })
+        });
+    }
+
     let upstreams = match inst.resolve_upstreams().await {
         Ok(u) => u,
         Err(err) => {
@@ -1045,7 +1127,8 @@ async fn handle_request(
 
     let guards = Arc::new(RequestGuards {
         _request: request_guard,
-        _permit: permit,
+        _permits: permits,
+        lease: inst.scheduler.acquire(traffic, tuning),
     });
     if is_websocket_upgrade(req.headers()) {
         req.extensions_mut().insert(Arc::clone(&guards));
@@ -1123,6 +1206,7 @@ async fn handle_request(
                 &client,
                 req,
                 target_url,
+                &guards.lease,
                 ForwardKind::Matrix,
                 false,
             )
@@ -1151,6 +1235,7 @@ async fn handle_request(
                 &client,
                 req,
                 target_url,
+                &guards.lease,
                 ForwardKind::Auth,
                 stripped_prefix,
             )
@@ -1172,6 +1257,7 @@ async fn handle_request(
                 &client,
                 req,
                 target_url,
+                &guards.lease,
                 ForwardKind::Web,
                 false,
             )
@@ -1181,8 +1267,22 @@ async fn handle_request(
     if response.body().is_end_stream() {
         response
     } else {
+        let sse = response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"))
+            });
+        let idle = (!sse && tuning.upstream_body_idle_timeout_secs > 0)
+            .then(|| Duration::from_secs(tuning.upstream_body_idle_timeout_secs));
         response.map(|body| {
             Body::new(TrackedBody {
+                idle,
+                timer: None,
+                metrics,
                 body,
                 guards: Some(guards),
             })
@@ -1712,6 +1812,7 @@ async fn forward_request(
     client: &ClientInfo,
     req: Request<Body>,
     target_url: Url,
+    lease: &Lease,
     kind: ForwardKind,
     strip_auth_prefix: bool,
 ) -> Response<Body> {
@@ -2049,6 +2150,7 @@ async fn forward_request(
     }
 
     let req_method = parts.method.clone();
+    let body_was_empty = body.is_end_stream();
     let mut outbound_body = match prepare_outbound_body(
         kind,
         &req_method,
@@ -2088,11 +2190,22 @@ async fn forward_request(
         has_range_request,
     };
 
+    let tuning = &server_cfg.transport;
+    let stats = tuning
+        .enable_upstream_metrics
+        .then_some(&state.metrics.upstream);
+    let header_deadline = lease.traffic.deadline(
+        tuning,
+        &target_url,
+        matches!(outbound_body, OutboundBody::Streaming(_)) && !body_was_empty,
+    );
+    let started = std::time::Instant::now();
     // Path A: Native Hyper HTTP/2+HTTP/1.1 with standard PROXY Protocol v1/v2 carrying real client IP!
     if outbound_pp.is_enabled()
         && let Some(ppv2) = &inst.ppv2_client
     {
-        let upstream_fut = ppv2.send_request_with_replay(
+        let upstream_fut = ppv2.send_scheduled(
+            lease.slot,
             parts.method,
             &target_url,
             host_override,
@@ -2102,19 +2215,23 @@ async fn forward_request(
             outbound_pp,
             Some(client.client_socket_addr()),
         );
-        let upstream_resp = if inst.profile.upstream.request_timeout_secs > 0 {
-            match tokio::time::timeout(
-                Duration::from_secs(inst.profile.upstream.request_timeout_secs),
-                upstream_fut,
-            )
-            .await
-            {
+        let legacy = inst.profile.upstream.request_timeout_secs;
+        let timeout = match (header_deadline, legacy) {
+            (d, 0) => d,
+            (Some(d), n) => Some(d.min(Duration::from_secs(n))),
+            (None, n) => Some(Duration::from_secs(n)),
+        };
+        let upstream_resp = if let Some(deadline) = timeout {
+            match tokio::time::timeout(deadline, upstream_fut).await {
                 Ok(res) => res,
                 Err(_) => {
                     state
                         .metrics
                         .upstream_errors_total
                         .fetch_add(1, Ordering::Relaxed);
+                    if let Some(m) = stats {
+                        m.header_timeouts.fetch_add(1, Ordering::Relaxed);
+                    }
                     warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), "PPv2 upstream request timed out");
                     return upstream_error_response(
                         kind,
@@ -2143,6 +2260,9 @@ async fn forward_request(
             }
         };
 
+        if let Some(m) = stats {
+            m.ttfb[lease.traffic as usize].observe(started.elapsed());
+        }
         if upstream_resp.status() == StatusCode::NOT_FOUND
             && kind == ForwardKind::Matrix
             && let Some(fallback_resp) = try_thumbnail_404_download_fallback(
@@ -2176,7 +2296,25 @@ async fn forward_request(
     let http_client = if should_maybe_rewrite_body {
         inst.rewrite_client()
     } else {
-        &inst.stream_client
+        match lease.client(&inst.stream_client, || {
+            build_http_client(
+                server_cfg,
+                &inst.profile,
+                &collect_pinned_sni_hosts(&inst.profile),
+                false,
+                false,
+            )
+        }) {
+            Ok(c) => c,
+            Err(err) => {
+                error!(profile=%inst.profile.name,error=%err,"failed to initialize upstream pool");
+                return upstream_error_response(
+                    kind,
+                    StatusCode::BAD_GATEWAY,
+                    "Upstream pool unavailable",
+                );
+            }
+        }
     };
 
     let reqwest_url = reqwest_url_for_sni(
@@ -2199,76 +2337,131 @@ async fn forward_request(
     };
 
     let can_replay = outbound_body.is_replayable();
-    let upstream_resp = match build_reqwest(outbound_body.into_reqwest_body())
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) if can_replay && is_retryable_reqwest_error(&err) => {
-            state
-                .metrics
-                .upstream_retries_total
-                .fetch_add(1, Ordering::Relaxed);
-            let is_connect = err.is_connect();
-            debug!(
-                profile = %inst.profile.name,
-                upstream = %target_url.origin().ascii_serialization(),
-                is_connect,
-                error = %err.without_url(),
-                "upstream transport failed on replayable request; retrying once"
-            );
-            if is_connect {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            match build_reqwest(outbound_body.into_reqwest_body())
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(retry_err) => {
-                    state
-                        .metrics
-                        .upstream_errors_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    if retry_err.is_timeout() {
-                        warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %retry_err.without_url(), "upstream request timed out after retry");
-                        return upstream_error_response(
-                            kind,
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "Upstream server timed out",
-                        );
-                    }
-                    warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %retry_err.without_url(), "upstream request failed after retry");
-                    return upstream_error_response(
-                        kind,
-                        StatusCode::BAD_GATEWAY,
-                        "Failed to connect to upstream server",
-                    );
-                }
-            }
+    let send = async {
+        let lane = if is_auth {
+            &inst.auth_lane
+        } else {
+            lease.lane()
+        };
+        let generation = lane.generation();
+        let first = lane
+            .send(
+                build_reqwest(outbound_body.into_reqwest_body()),
+                tuning,
+                false,
+                false,
+                stats,
+            )
+            .await?;
+        let origin_host = || {
+            target_url.host_str().filter(|h| {
+                h.parse::<IpAddr>().is_err()
+                    && inst
+                        .profile
+                        .upstream
+                        .outbound_proxy
+                        .as_ref()
+                        .is_none_or(|_| {
+                            should_bypass_outbound_proxy(
+                                h,
+                                &inst.profile.upstream.outbound_no_proxy,
+                            )
+                        })
+            })
+        };
+        if tuning.adaptive_ip_selection
+            && generation.is_multiple_of(2)
+            && let Ok(r) = &first
+            && let Some(host) = origin_host()
+            && let Some(ip) = r.remote_addr()
+        {
+            global_dns_resolver().success(host, ip.ip());
         }
+        if let Err(e) = &first
+            && e.is_connect()
+            && let Some(host) = origin_host()
+        {
+            global_dns_resolver().failed(
+                host,
+                tuning.dns_failure_refresh,
+                tuning.adaptive_ip_selection,
+            );
+        }
+        match first {
+            Err(err) if is_retryable_reqwest_error(&err) => {
+                lane.invalidate(generation);
+                if !can_replay {
+                    return Err(err.without_url().into());
+                }
+                state
+                    .metrics
+                    .upstream_retries_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let retry_start = std::time::Instant::now();
+                let retry = lane
+                    .send(
+                        build_reqwest(outbound_body.into_reqwest_body()),
+                        tuning,
+                        true,
+                        err.is_connect(),
+                        stats,
+                    )
+                    .await?;
+                if let Some(m) = stats {
+                    m.reconnect.observe(retry_start.elapsed());
+                }
+                retry.map_err(|e| anyhow::Error::new(e.without_url()))
+            }
+            other => other.map_err(|e| anyhow::Error::new(e.without_url())),
+        }
+    };
+    let send = lease.with_budget(
+        tuning
+            .enable_upstream_metrics
+            .then(|| state.metrics.clone()),
+        send,
+    );
+    let result = if let Some(deadline) = header_deadline {
+        tokio::time::timeout(deadline, send)
+            .await
+            .map_err(anyhow::Error::new)
+            .and_then(|r| r)
+    } else {
+        send.await
+    };
+    let upstream_resp = match result {
+        Ok(r) => r,
         Err(err) => {
             state
                 .metrics
                 .upstream_errors_total
                 .fetch_add(1, Ordering::Relaxed);
-            if err.is_timeout() {
-                warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %err.without_url(), "upstream request timed out");
-                return upstream_error_response(
+            let timeout = err.is::<tokio::time::error::Elapsed>()
+                || err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_timeout());
+            if timeout && let Some(m) = stats {
+                m.header_timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+            warn!(profile=%inst.profile.name,upstream=%target_url.origin().ascii_serialization(),error=%err,"upstream request failed");
+            return if timeout {
+                upstream_error_response(
                     kind,
                     StatusCode::GATEWAY_TIMEOUT,
                     "Upstream server timed out",
-                );
-            }
-            warn!(profile = %inst.profile.name, upstream = %target_url.origin().ascii_serialization(), error = %err.without_url(), "upstream request failed");
-            return upstream_error_response(
-                kind,
-                StatusCode::BAD_GATEWAY,
-                "Failed to connect to upstream server",
-            );
+                )
+            } else {
+                upstream_error_response(
+                    kind,
+                    StatusCode::BAD_GATEWAY,
+                    "Failed to connect to upstream server",
+                )
+            };
         }
     };
-
+    if let Some(m) = stats {
+        m.ttfb[lease.traffic as usize].observe(started.elapsed());
+    }
     if upstream_resp.status() == StatusCode::NOT_FOUND
         && kind == ForwardKind::Matrix
         && let Some(fallback_resp) = try_thumbnail_404_download_fallback(
@@ -3013,7 +3206,13 @@ async fn finish_hyper_response(
 
     if do_body_rewrite {
         let orig_content_encoding = resp_headers.get(http::header::CONTENT_ENCODING).cloned();
-        match read_bounded_incoming(resp_body, max_bytes).await {
+        match read_bounded_incoming(
+            resp_body,
+            max_bytes,
+            server_cfg.transport.upstream_body_idle_timeout_secs,
+        )
+        .await
+        {
             Ok(BoundedBody::Buffered(bytes)) => {
                 let Ok(out) =
                     apply_buffered_body_rewrite(rewrite_mode, rewriter, &content_encoding, bytes)
@@ -3162,7 +3361,13 @@ async fn finish_reqwest_response(
     };
 
     if do_body_rewrite {
-        match read_bounded_reqwest(upstream_resp, max_bytes).await {
+        match read_bounded_reqwest(
+            upstream_resp,
+            max_bytes,
+            server_cfg.transport.upstream_body_idle_timeout_secs,
+        )
+        .await
+        {
             Ok(BoundedBody::Buffered(bytes)) => {
                 let Ok(out) =
                     apply_buffered_body_rewrite(rewrite_mode, rewriter, &content_encoding, bytes)
@@ -3475,12 +3680,25 @@ enum BoundedBody {
     Overflowed(Body),
 }
 
+async fn next_chunk<T>(future: impl Future<Output = T>, idle_secs: u64) -> Result<T> {
+    if idle_secs == 0 {
+        return Ok(future.await);
+    }
+    tokio::time::timeout(Duration::from_secs(idle_secs), future)
+        .await
+        .context("upstream rewrite body stalled")
+}
+
 async fn read_bounded_reqwest(
     mut resp: reqwest::Response,
     max_bytes: usize,
+    idle_secs: u64,
 ) -> Result<BoundedBody> {
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+    while let Some(chunk) = next_chunk(resp.chunk(), idle_secs)
+        .await?
+        .map_err(reqwest::Error::without_url)?
+    {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             let prefix = Bytes::from(buf);
             let rest = resp.bytes_stream();
@@ -3495,9 +3713,10 @@ async fn read_bounded_reqwest(
 async fn read_bounded_incoming(
     mut incoming: hyper::body::Incoming,
     max_bytes: usize,
+    idle_secs: u64,
 ) -> Result<BoundedBody> {
     let mut buf = Vec::new();
-    while let Some(frame_res) = incoming.frame().await {
+    while let Some(frame_res) = next_chunk(incoming.frame(), idle_secs).await? {
         let frame = frame_res.context("upstream body frame error")?;
         if let Ok(chunk) = frame.into_data() {
             if buf.len().saturating_add(chunk.len()) > max_bytes {

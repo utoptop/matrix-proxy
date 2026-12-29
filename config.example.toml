@@ -1,5 +1,5 @@
 # =============================================================================
-# matrix-proxy v2.6.0 — Clean Configuration Reference (Matrix + Generic HTTPS Web)
+# matrix-proxy v2.7.0 — Clean Configuration Reference (Matrix + Generic HTTPS Web)
 # =============================================================================
 # THREE SIMPLE LAYERS (Highest -> Lowest Precedence):
 #   1. `[[proxies]]` / `[[web_proxies]]` — Per-node config (ALWAYS wins over `[defaults]` & `[server]`)
@@ -65,6 +65,26 @@ proxy_protocol_pool_max_entries = 512
 tcp_keepalive_secs = 30
 tcp_nodelay = true
 listen_backlog = 4096
+
+# 2.7.0 optional outbound tuning. These are the built-in defaults.
+separate_sync_pool = true           # Matrix long polling and Sliding Sync
+separate_bulk_pool = true           # Matrix media, Range, WebDAV, SSE and large uploads
+adaptive_h2_pool = true             # scale lazily using in-flight requests in each group
+h2_min_connections_per_host = 1     # minimum scheduling width, no eager socket allocation
+h2_max_connections_per_host = 4     # maximum width per group, up to 16
+h2_streams_per_connection = 64      # expansion threshold, not a peer SETTINGS override
+max_concurrent_connects_per_host = 4 # simultaneous dials per traffic group / PP profile
+reconnect_coalescing = true
+reconnect_jitter_ms = 10
+h2_keepalive_interval_secs = 20     # 0 disables PING
+h2_keepalive_timeout_secs = 20
+dns_failure_refresh = true
+adaptive_ip_selection = true
+reserved_api_concurrency_percent = 0 # e.g. 10 reserves 10% of listener capacity
+upstream_response_header_timeout_secs = 0 # opt-in, e.g. 30 for finite API calls
+sync_timeout_grace_secs = 20        # added to sync timeout when header deadline is enabled
+upstream_body_idle_timeout_secs = 0 # opt-in, e.g. 120, excludes SSE and WS
+enable_upstream_metrics = true
 
 # Optional: Auth-safe edge cache for immutable Matrix media & thumbnails (L1 RAM + L2 SSD/disk LRU).
 # Disabled by default; enable to serve avatars, thumbnails & repeat media at <1ms from the proxy edge.
@@ -174,6 +194,7 @@ media_preload_avatar_sizes = ["96x96:crop"]
 # -----------------------------------------------------------------------------
 [[proxies]]
 name = "matrix-primary"
+# max_concurrent_requests = 2000     # optional per-profile limit in addition to listener cap
 matrix_proxy_public_url = "https://matrix1.example.com"
 upstream_matrix_server_url = "https://matrix-client.example.org"
 upstream_matrix_auth_url = "https://account.example.org"

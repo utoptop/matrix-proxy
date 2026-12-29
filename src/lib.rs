@@ -9,4 +9,5 @@ pub mod proxy;
 pub mod rewrite;
 pub mod root_page;
 pub mod router;
+mod transport;
 pub mod ws;

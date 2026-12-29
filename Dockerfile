@@ -44,7 +44,7 @@ RUN groupadd --gid 1000 matrixproxy \
     && useradd --uid 1000 --gid matrixproxy --no-create-home matrixproxy
 
 WORKDIR /app
-ARG APP_VERSION=2.6.0
+ARG APP_VERSION=2.7.0
 LABEL org.opencontainers.image.title="matrix-proxy" \
       org.opencontainers.image.description="Rust reverse proxy for Matrix, WebDAV and HTTPS services with HTTP/2, WebSocket, SSE and PROXY Protocol support" \
       org.opencontainers.image.version="${APP_VERSION}" \

@@ -23,6 +23,8 @@ const HAPPY_EYEBALLS_MAX_CANDIDATES: usize = 4;
 struct CachedDnsEntry {
     ips: Arc<[IpAddr]>,
     resolved_at: Instant,
+    preferred: Option<IpAddr>,
+    last_failure: Option<Instant>,
 }
 
 /// Process-wide async TTL DNS cache with Stale-While-Revalidate (SWR), singleflight coalescing,
@@ -148,9 +150,11 @@ impl CachingDnsResolver {
     }
 
     async fn lookup_and_store(&self, key: &str) -> Result<Arc<[IpAddr]>> {
-        let raw_addrs = tokio::net::lookup_host((key, 0u16))
-            .await
-            .with_context(|| format!("DNS resolution failed for '{key}'"))?;
+        let raw_addrs =
+            tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((key, 0u16)))
+                .await
+                .context("DNS resolution timed out")?
+                .with_context(|| format!("DNS resolution failed for '{key}'"))?;
 
         let ordered = interleave_dual_stack(raw_addrs.map(|sa| sa.ip()));
         if ordered.is_empty() {
@@ -167,13 +171,85 @@ impl CachingDnsResolver {
                     guard.clear();
                 }
             }
+            let previous = guard.get(key);
+            let last_failure = previous.and_then(|e| e.last_failure);
+            let preferred = previous
+                .and_then(|e| e.preferred)
+                .filter(|ip| ips.contains(ip));
             guard.insert(
                 key.to_string(),
                 CachedDnsEntry {
                     ips: Arc::clone(&ips),
                     resolved_at: Instant::now(),
+                    preferred,
+                    last_failure,
                 },
             );
+        }
+        Ok(ips)
+    }
+
+    // Only prefer an IP already present in the current DNS answer. A peer
+    // behind a CONNECT tunnel or a pinned SNI alias must never enter the cache.
+    pub(crate) fn success(&self, host: &str, ip: IpAddr) {
+        if let Some(entry) = self.cache.write().get_mut(&host.to_ascii_lowercase())
+            && entry.ips.len() > 1
+            && entry.ips.contains(&ip)
+        {
+            entry.preferred = Some(ip);
+        }
+    }
+    pub(crate) fn failed(self: &Arc<Self>, host: &str, refresh: bool, adaptive: bool) {
+        let key = host.to_ascii_lowercase();
+        {
+            let mut cache = self.cache.write();
+            let Some(entry) = cache.get_mut(&key) else {
+                return;
+            };
+            if entry
+                .last_failure
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return;
+            }
+            entry.last_failure = Some(Instant::now());
+            if adaptive && entry.ips.len() > 1 {
+                let index = entry
+                    .preferred
+                    .and_then(|ip| entry.ips.iter().position(|x| *x == ip))
+                    .unwrap_or(0);
+                entry.preferred = Some(entry.ips[(index + 1) % entry.ips.len()]);
+            }
+        }
+        if refresh {
+            self.spawn_background_refresh(key);
+        }
+    }
+    async fn candidates(
+        self: &Arc<Self>,
+        host: &str,
+        family: UpstreamIpVersion,
+        adaptive: bool,
+    ) -> Result<Vec<IpAddr>> {
+        let mut ips = self.resolve_ips_for_family(host, family).await?;
+        if adaptive
+            && ips.len() > 1
+            && let Some(ip) = self
+                .cache
+                .read()
+                .get(&host.to_ascii_lowercase())
+                .and_then(|e| e.preferred)
+            && let Some(index) = ips.iter().position(|x| *x == ip)
+        {
+            // Preserve strict family preferences and dual-stack interleaving.
+            let first = if family == UpstreamIpVersion::Auto {
+                0
+            } else {
+                ips.iter()
+                    .position(|a| a.is_ipv4() == ip.is_ipv4())
+                    .unwrap_or(index)
+            };
+            ips.swap(first, index);
         }
         Ok(ips)
     }
@@ -236,7 +312,49 @@ impl CachingDnsResolver {
         keepalive: Duration,
         family: UpstreamIpVersion,
     ) -> Result<TcpStream> {
-        let ips = self.resolve_ips_for_family(host, family).await?;
+        self.connect_with_policy(
+            host,
+            port,
+            nodelay,
+            keepalive,
+            family,
+            &crate::config::TransportConfig::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_with_policy(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        nodelay: bool,
+        keepalive: Duration,
+        family: UpstreamIpVersion,
+        cfg: &crate::config::TransportConfig,
+    ) -> Result<TcpStream> {
+        let ips = self
+            .candidates(host, family, cfg.adaptive_ip_selection)
+            .await?;
+        let result = Self::race(ips, host, port, nodelay, keepalive).await;
+        match &result {
+            Ok(stream) if cfg.adaptive_ip_selection => {
+                if let Ok(peer) = stream.peer_addr() {
+                    self.success(host, peer.ip());
+                }
+            }
+            Err(_) => self.failed(host, cfg.dns_failure_refresh, cfg.adaptive_ip_selection),
+            _ => {}
+        }
+        result
+    }
+
+    async fn race(
+        ips: Vec<IpAddr>,
+        host: &str,
+        port: u16,
+        nodelay: bool,
+        keepalive: Duration,
+    ) -> Result<TcpStream> {
         if ips.len() == 1 {
             let addr = SocketAddr::new(ips[0], port);
             let stream = TcpStream::connect(addr)
@@ -335,12 +453,17 @@ impl Resolve for CachingDnsResolver {
 /// while applying per-profile IP family selection (`auto` / `prefer_ipv6` / `ipv6` / `ipv4`) and
 /// optional pinned `(sni_hostname, ip)` mappings for literal IPv6/IPv4 HTTPS upstreams with SNI.
 pub struct ScopedDnsResolver {
+    adaptive: bool,
     inner: Arc<CachingDnsResolver>,
     ip_version: UpstreamIpVersion,
     pinned_hosts: Vec<(String, IpAddr)>,
 }
 
 impl ScopedDnsResolver {
+    pub fn adaptive(mut self, enabled: bool) -> Self {
+        self.adaptive = enabled;
+        self
+    }
     pub fn new(
         inner: Arc<CachingDnsResolver>,
         ip_version: UpstreamIpVersion,
@@ -348,6 +471,7 @@ impl ScopedDnsResolver {
     ) -> Self {
         Self {
             inner,
+            adaptive: true,
             ip_version,
             pinned_hosts,
         }
@@ -371,14 +495,17 @@ impl Resolve for ScopedDnsResolver {
 
         let resolver = Arc::clone(&self.inner);
         let ip_version = self.ip_version;
+        let adaptive = self.adaptive;
         Box::pin(async move {
+            let start = Instant::now();
             let ips = resolver
-                .resolve_ips_for_family(&host, ip_version)
+                .candidates(&host, ip_version, adaptive)
                 .await
                 .map_err(|e| {
                     Box::new(std::io::Error::other(e.to_string()))
                         as Box<dyn std::error::Error + Send + Sync>
                 })?;
+            crate::transport::dns_observed(start.elapsed());
             let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
             let iter: Addrs = Box::new(addrs.into_iter());
             Ok(iter)
@@ -445,6 +572,63 @@ fn interleave_dual_stack(ips: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn prefers_successful_addresses_and_only_rotates_once_per_failure_burst() {
+        let resolver = Arc::new(CachingDnsResolver::new());
+        let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let c = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let host = "origin.test";
+        resolver.cache.write().insert(
+            host.into(),
+            CachedDnsEntry {
+                ips: Arc::from([a, c, b]),
+                resolved_at: Instant::now(),
+                preferred: None,
+                last_failure: None,
+            },
+        );
+        resolver.success(host, b);
+        resolver.success(host, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            resolver
+                .candidates(host, UpstreamIpVersion::Auto, true)
+                .await
+                .unwrap(),
+            vec![b, c, a]
+        );
+        assert_eq!(
+            resolver
+                .candidates(host, UpstreamIpVersion::Ipv4, true)
+                .await
+                .unwrap(),
+            vec![b, a]
+        );
+        assert_eq!(
+            resolver
+                .candidates(host, UpstreamIpVersion::PreferIpv6, true)
+                .await
+                .unwrap(),
+            vec![c, b, a]
+        );
+        assert_eq!(
+            resolver
+                .candidates(host, UpstreamIpVersion::Auto, false)
+                .await
+                .unwrap(),
+            vec![a, c, b]
+        );
+        resolver.failed(host, false, true);
+        resolver.failed(host, false, true);
+        assert_eq!(
+            resolver
+                .candidates(host, UpstreamIpVersion::Auto, true)
+                .await
+                .unwrap()[0],
+            a
+        );
+    }
 
     #[tokio::test]
     async fn cancelled_lookup_wakes_even_unpolled_waiters() {
